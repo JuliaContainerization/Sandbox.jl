@@ -174,6 +174,7 @@ operations(config) = (args = first(Sandbox.launcher_invocation(config, `/bin/tru
         # No sudo, and no emulation yet
         @test_throws ArgumentError command(SandboxConfig(; rootfs, mode=:sudo), `/bin/true`)
         @test_throws ArgumentError command(SandboxConfig(; rootfs, multiarch=[Platform("x86_64", "linux")]), `/bin/true`)
+        @test_throws ArgumentError run(SandboxConfig(; rootfs, multiarch=[Platform("x86_64", "linux")]), `/bin/true`)
         @test command(SandboxConfig(; rootfs, multiarch=[Platform("aarch64", "linux")]), `/bin/true`) isa Cmd
     end
 
