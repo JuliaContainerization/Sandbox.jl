@@ -145,18 +145,36 @@ function default_mounts()
     return mounts
 end
 
-# Normalizes a destination, lexically; the launcher resolves it in the sandbox.
-function destination(path::AbstractString)
-    startswith(path, "/") || throw(ArgumentError("mount destination \"$(path)\" is not absolute"))
-    path = normpath(path)
-    length(path) > 1 && endswith(path, "/") && (path = chop(path))
-    path == "/" && throw(ArgumentError("the root of the sandbox is its `rootfs`, not a mount"))
-    within(path, "/proc") && throw(ArgumentError("mount destination \"$(path)\" is in /proc, which the sandbox mounts itself"))
-    return String(path)
+# Destinations, `cwd` and symlink targets are paths in the sandbox, so Linux paths
+# whatever the host: these helpers don't use Base's path functions, which follow the host
+# (on Windows, `normpath` turns `/` into `\`, and a backslash separates components).
+
+# The components of a Linux path, with `.` and `..` resolved lexically.
+function linux_components(path::AbstractString)
+    components = String[]
+    for c in split(path, '/'; keepempty=false)
+        if c == ".."
+            isempty(components) || pop!(components)
+        elseif c != "."
+            push!(components, c)
+        end
+    end
+    return components
 end
 
-# Whether `path` is `dir` or below it.
-within(path, dir) = (p = splitpath(path); d = splitpath(dir); length(p) >= length(d) && p[1:length(d)] == d)
+# Normalizes a destination, lexically; the launcher resolves it in the sandbox.
+function destination(path::AbstractString)
+    startswith(path, '/') || throw(ArgumentError("mount destination \"$(path)\" is not absolute"))
+    components = linux_components(path)
+    isempty(components) && throw(ArgumentError("the root of the sandbox is its `rootfs`, not a mount"))
+    path = "/" * join(components, '/')
+    within(path, "/proc") && throw(ArgumentError("mount destination \"$(path)\" is in /proc, which the sandbox mounts itself"))
+    return path
+end
+
+# Whether the destination `path` is `dir` or below it.
+within(path, dir) = (p = linux_components(path); d = linux_components(dir);
+                     length(p) >= length(d) && p[1:length(d)] == d)
 
 # The mounts given to `SandboxConfig`, in order: a vector as it is, a dictionary with
 # parents before their children.
@@ -170,4 +188,4 @@ function normalize_mounts(mounts::AbstractVector)
     return normalized
 end
 normalize_mounts(mounts::AbstractDict) =
-    sort!(normalize_mounts(collect(mounts)); by=m -> splitpath(m.first))
+    sort!(normalize_mounts(collect(mounts)); by=m -> linux_components(m.first))

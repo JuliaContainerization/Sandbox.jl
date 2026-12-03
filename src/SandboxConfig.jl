@@ -73,7 +73,7 @@ struct SandboxConfig
                     throw(ArgumentError("mount source \"$(source)\" of \"$(dest)\" is not absolute"))
             end
         end
-        isabspath(cwd) || throw(ArgumentError("cwd \"$(cwd)\" is not absolute"))
+        startswith(cwd, '/') || throw(ArgumentError("cwd \"$(cwd)\" is not absolute"))
         mode in (:userns, :sudo) || throw(ArgumentError("mode must be :userns or :sudo, not $(repr(mode))"))
         tmpfs_size === nothing || (tmpfs_size = Tmpfs(size=tmpfs_size).size)
         multiarch_formats(multiarch)  # throws for unsupported platforms

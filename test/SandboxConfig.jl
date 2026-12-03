@@ -37,6 +37,18 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         # Destinations are normalized
         config = SandboxConfig(; rootfs, defaults=false, mounts=["/a//b/../c/" => Tmpfs()])
         @test first.(config.mounts) == ["/a/c"]
+        config = SandboxConfig(; rootfs, defaults=false, mounts=["//a/./b/../../../c" => Tmpfs()])
+        @test first.(config.mounts) == ["/c"]
+
+        # Destinations, `cwd` and symlink targets are Linux paths on every host: a
+        # backslash is an ordinary character, and a target is kept as it is
+        config = SandboxConfig(; rootfs, defaults=false, cwd="/w\\x",
+                               mounts=["/a\\b/" => Tmpfs(), "/l" => Symlink("../x/./y")])
+        @test first.(config.mounts) == ["/a\\b", "/l"]
+        @test config.cwd == "/w\\x"
+        @test operations(config)[end-2:end] == ["--symlink", "../x/./y", "/l"]
+        @test Sandbox.within("/a/b", "/a") && Sandbox.within("/a", "/a/")
+        @test !Sandbox.within("/ab", "/a") && !Sandbox.within("/a\\b", "/a")
 
         # Any collection of pairs will do
         for mounts in (Any["/a" => Tmpfs()], Pair{String,Any}["/a" => Tmpfs()], Dict{String,Any}("/a" => Tmpfs()))
@@ -123,6 +135,8 @@ operations(config) = (args = command(config, `/bin/true`).exec;
     @testset "errors" begin
         @test_throws ArgumentError SandboxConfig(; rootfs="rootfs")
         @test_throws ArgumentError SandboxConfig(; rootfs, cwd="work")
+        @test_throws ArgumentError SandboxConfig(; rootfs, cwd="C:\\work")
+        @test_throws ArgumentError SandboxConfig(; rootfs, mounts=["C:\\d" => Tmpfs()])
         @test_throws ArgumentError SandboxConfig(; rootfs, mode=:docker)
         @test_throws ArgumentError SandboxConfig(; rootfs, mounts=["d" => Tmpfs()])
         @test_throws ArgumentError SandboxConfig(; rootfs, mounts=["/" => Tmpfs()])
