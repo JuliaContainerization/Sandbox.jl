@@ -1,14 +1,18 @@
-# Which launcher to test: `SANDBOX_BUILD_LOCAL_SANDBOX=true` builds it from `deps/`, `false`
-# (the default) uses UserNSSandbox_jll's, and `auto` builds it only if `deps/` changed after
-# that JLL was built, as there is no JLL for such a change before it is merged.
+# Which launcher (on macOS, which helper) to test: `SANDBOX_BUILD_LOCAL_SANDBOX=true` builds
+# it from `deps/`, `false` (the default) uses UserNSSandbox_jll's (SandboxVM_jll's), and
+# `auto` builds it only if its sources changed after that JLL was built, as there is no JLL
+# for such a change before it is merged.
 REPO_ROOT = dirname(@__DIR__)
 launcher_source = lowercase(get(ENV, "SANDBOX_BUILD_LOCAL_SANDBOX", "false"))
 should_build_local_sandbox = if launcher_source == "auto"
     using Pkg
     include(joinpath(REPO_ROOT, "deps", "build_ci.jl"))
-    jll_version = only(d.version for d in values(Pkg.dependencies()) if d.name == "UserNSSandbox_jll")
-    if launcher_changed_since(jll_version)
-        msg = "The launcher changed after UserNSSandbox_jll $(jll_version) was built, so it is built from source. Releasing needs a new JLL."
+    # on macOS, the local build is the helper's; what runs in its VM remains the JLL's
+    jll_name, sources = Sys.isapple() ? ("SandboxVM", HELPER_SOURCES) :
+                                        ("UserNSSandbox", LAUNCHER_SOURCES)
+    jll_version = only(d.version for d in values(Pkg.dependencies()) if d.name == "$(jll_name)_jll")
+    if sources_changed_since(jll_name, jll_version, sources)
+        msg = "What $(jll_name)_jll builds changed after $(jll_version) was built, so it is built from source. Releasing needs a new JLL."
         # a release must use the launcher its JLL ships
         startswith(get(ENV, "GITHUB_REF", ""), "refs/tags/") && error(msg)
         haskey(ENV, "GITHUB_ACTIONS") && println("::warning ::", msg)
