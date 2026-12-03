@@ -46,7 +46,11 @@ Behaviour that changed:
 - Without `persist`, changes go to a tmpfs (`tmpfs_size`, 1G by default).  Sandbox.jl 2
   persisted by default, in a directory that `with_executor` removed at the end.
 - A persist directory can only be used by one sandbox at a time; another fails (exit
-  code 125).
+  code 125).  Its contents are specific to the platform: don't read or change them.
+- `rootfs`, `persist` and the sources of the binds and overlays in a config are host
+  paths; mount destinations, `cwd` and symlink targets are Linux paths on every host.
+- `Overlay(dir)` and `Overlay([top, ..., base])`, with `readonly`, are the public
+  constructors; `Overlay`'s fields are internal.
 - The launcher no longer sets `FORCE_SANDBOX_MODE=unprivileged` in the sandbox, and doesn't
   read it.  A caller that nests Sandbox.jl 2 sets it in `env` itself.
 - `Sandbox.command` doesn't register binfmt interpreters for `multiarch`; `run` and

@@ -2,7 +2,7 @@
     Sandbox.scratch_persist_dir() -> String
 
 A new directory in Sandbox.jl's scratch space, to use as a `persist` directory.  It is the
-caller's: nothing removes it automatically.  The scratch space is in the Julia depot,
+caller's: nothing removes it automatically (see [`Sandbox.remove_persist`](@ref)).  The scratch space is in the Julia depot,
 which can be on a filesystem that can't hold the changes of an overlay (see
 [`Sandbox.probe_persist`](@ref)).
 """
@@ -51,9 +51,9 @@ end
 """
     Sandbox.remove_persist(dir; mode=:userns)
 
-Removes the persist directory `dir`, which no sandbox may be using.  overlayfs leaves
-directories in it that can't be read (mode 000), so this gives everything in it to the
-user to remove, including the files that hard links in it share with others (which only
+Removes the persist directory `dir`, which no sandbox may be using.  What a sandbox keeps
+in it is specific to the platform.  On Linux, overlayfs leaves directories in it that
+can't be read (mode 000), so this gives everything in it to the user to remove, including the files that hard links in it share with others (which only
 the host can put there).  In `:sudo` mode, its directories belong to root, so this uses
 `sudo` then.
 """

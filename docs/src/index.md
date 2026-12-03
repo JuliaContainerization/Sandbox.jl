@@ -4,6 +4,12 @@
 root filesystem of your choice, with the host paths you choose mounted in it, on Linux,
 with user namespaces.  See the README for an introduction.
 
+Paths on the host, such as a config's `rootfs` and `persist` and the sources of binds and
+overlays, are in the host's syntax.  Paths in the sandbox, such as mount destinations, the
+working directory and symlink targets, are Linux paths.  The contents of a `persist`
+directory are specific to the platform: create it, pass it to sandboxes one at a time, and
+remove it with `Sandbox.remove_persist`.
+
 ```@docs
 SandboxConfig
 Sandbox.command

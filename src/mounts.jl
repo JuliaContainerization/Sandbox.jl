@@ -42,6 +42,9 @@ of the rootfs's, while the rest of its `/etc` shows through.
 The changes are kept per destination: with `readonly=true`, an overlay shows (read-only)
 what an earlier overlay at the same destination wrote to the same `persist` directory,
 over its sources.
+
+Only these constructors are public: `Overlay`'s fields and its other constructors are
+internal and may change.
 """
 struct Overlay <: Mount
     sources::Vector{String}
@@ -80,8 +83,9 @@ end
 """
     Symlink(target)
 
-A symbolic link to `target`, which is resolved in the sandbox.  A link that is already
-there with the same target is fine; anything else there is an error.
+A symbolic link to `target`, a Linux path that is kept as it is, relative or not, and
+resolved in the sandbox.  A link that is already there with the same target is fine;
+anything else there is an error.
 """
 struct Symlink <: Mount
     target::String
@@ -125,8 +129,12 @@ operation(dest, ::CgroupView) = String["--cgroup", dest]
 
 The mounts every sandbox gets before those of its config, unless it says
 `defaults=false`: a fresh `/dev` with the usual device nodes, pseudo-terminals and
-`/dev/shm`, the host's `/sys` read-only, and a read-only view of the sandbox's cgroup.
+`/dev/shm`, the `/sys` of the Linux system that runs the launcher read-only, and a read-only view of the sandbox's cgroup.
 (/proc is always the procfs of the sandbox's PID namespace.)
+
+The sources of these binds are paths of the Linux system that runs the launcher: the
+host, or a VM on a host that runs the launcher in one.  A bind of the same path in a
+config's `mounts` is a host path.
 """
 function default_mounts()
     mounts = Pair{String,Mount}["/dev" => Tmpfs(mode=0o755)]

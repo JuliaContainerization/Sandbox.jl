@@ -21,9 +21,10 @@ What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command int
 - `hostname`: the sandbox's hostname.
 - `persist`: a directory that keeps the changes to the rootfs and to the overlays, for a
   later sandbox with the same directory to see.  It belongs to the caller, who creates
-  it and removes it, and only one sandbox may use it at a time.  See
-  [`Sandbox.probe_persist`](@ref).  Without it, changes go to a tmpfs and are gone when
-  the command exits.
+  it and removes it (with [`Sandbox.remove_persist`](@ref)), and only one sandbox may use
+  it at a time.  What it contains is specific to the platform and not for the caller to
+  read or change.  See [`Sandbox.probe_persist`](@ref).  Without it, changes go to a
+  tmpfs and are gone when the command exits.
 - `tmpfs_size`: the size of that tmpfs, `"1G"` by default.
 - `mode`: `:userns` sets up the sandbox in a user namespace, without privileges.  `:sudo`
   sets it up as root, through `sudo`, for kernels that don't allow an overlay in a user
@@ -32,6 +33,10 @@ What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command int
   QEMU.  [`Sandbox.register_multiarch`](@ref) registers what that needs with the kernel
   (`run` does so itself).
 - `verbose`: have the launcher tell what it sets up.
+
+`rootfs`, `persist` and the sources of binds and overlays are paths on the host, in its
+syntax.  Mount destinations, `cwd` and symlink targets are paths in the sandbox, which are
+Linux paths on any host.
 """
 struct SandboxConfig
     rootfs::String
