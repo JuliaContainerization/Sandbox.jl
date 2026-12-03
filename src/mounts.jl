@@ -104,13 +104,16 @@ read-only directory.
 """
 struct CgroupView <: Mount end
 
-operation(dest, m::Bind) = String[
+# The launcher's arguments for mounting `m` at `dest`, with `hostpath` applied to its
+# sources.
+operation(dest, m::Bind, hostpath=identity) = String[
     string("--", m.writable ? "" : "ro-", m.devices ? "dev-" : "", "bind", m.optional ? "-try" : ""),
-    m.source, dest]
+    hostpath(m.source), dest]
 # The launcher takes the layers below the topmost one bottommost first, before it.
-operation(dest, m::Overlay) = String[
-    collect(Iterators.flatten(("--overlay-src", s) for s in reverse(m.sources[2:end])));
-    m.readonly ? "--ro-overlay" : "--overlay"; first(m.sources); dest]
+operation(dest, m::Overlay, hostpath=identity) = String[
+    collect(Iterators.flatten(("--overlay-src", hostpath(s)) for s in reverse(m.sources[2:end])));
+    m.readonly ? "--ro-overlay" : "--overlay"; hostpath(first(m.sources)); dest]
+operation(dest, m::Mount, hostpath) = operation(dest, m)
 operation(dest, m::Tmpfs) = String["--tmpfs", dest,
     join(["mode=$(string(m.mode, base=8))"; m.size === nothing ? String[] : ["size=$(m.size)"]], ",")]
 operation(dest, m::Symlink) = String["--symlink", m.target, dest]

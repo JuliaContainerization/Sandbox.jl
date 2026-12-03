@@ -83,14 +83,52 @@ struct SandboxConfig
     end
 end
 
-# The mounts, defaults included, in the order the launcher mounts them.
-function all_mounts(config::SandboxConfig)
-    config.defaults || return config.mounts
-    defaults = filter(default_mounts()) do (dest, _)
+# The default mounts that the config keeps.
+function active_defaults(config::SandboxConfig)
+    config.defaults || return Pair{String,Mount}[]
+    return filter(default_mounts()) do (dest, _)
         !any(m -> within(dest, m.first), config.mounts)
     end
-    return [defaults; config.mounts]
 end
+
+# The launcher's arguments (without the launcher) and the environment of the command, for
+# running `cmd` in `config`.  `hostpath` maps a host path of the config, its rootfs or a
+# mount source, to that path where the launcher runs, and `persist` is the launcher's path
+# of the persist directory (in a VM, where the guest mounted its disk image).  On a Linux host both are the config's own; another host
+# runs the launcher in a Linux VM.  Paths in the sandbox (destinations, `cwd`, symlink
+# targets and `cmd`) are passed as they are, and so are the sources of the default mounts,
+# which belong to the system that runs the launcher.
+function launcher_invocation(config::SandboxConfig, cmd::Cmd;
+                             hostpath=identity, persist=config.persist)
+    args = String[]
+    config.verbose && push!(args, "--verbose")
+    config.mode == :sudo && push!(args, "--privileged")
+    append!(args, ["--rootfs", hostpath(config.rootfs), "--cd", config.cwd,
+                   "--uid", string(config.uid), "--gid", string(config.gid)])
+    persist === nothing || append!(args, ["--persist", persist])
+    config.tmpfs_size === nothing || append!(args, ["--tmpfs-size", config.tmpfs_size])
+    config.hostname === nothing || append!(args, ["--hostname", config.hostname])
+    for (dest, m) in active_defaults(config)
+        append!(args, operation(dest, m))
+    end
+    for (dest, m) in config.mounts
+        append!(args, operation(dest, m, hostpath))
+    end
+    push!(args, "--")
+    append!(args, cmd.exec)
+
+    env = copy(config.env)
+    for var in something(cmd.env, String[])
+        name, value = split(var, '='; limit=2)
+        env[name] = value
+    end
+    return args, sort!(["$(name)=$(value)" for (name, value) in env])
+end
+
+# `args` as a `Cmd` with the environment `env` and the execution flags of `cmd`.
+host_command(args::Vector{String}, env::Vector{String}, cmd::Cmd) =
+    Cmd(Cmd(args); env, ignorestatus=cmd.ignorestatus, cpus=cmd.cpus,
+        detach=cmd.flags & Base.UV_PROCESS_DETACHED != 0)
 
 """
     Sandbox.command(config::SandboxConfig, cmd::Cmd) -> Cmd
@@ -112,26 +150,8 @@ function command(config::SandboxConfig, cmd::Cmd)
         throw(ArgumentError("the working directory in the sandbox is the config's `cwd`, not the command's `dir`"))
     UserNSSandbox_jll.is_available() ||
         error("Sandbox.jl needs a Linux host; on macOS or Windows, run it in a Linux VM or in WSL2")
-    args =String[UserNSSandbox_jll.sandbox_path]
-    config.verbose && push!(args, "--verbose")
-    config.mode == :sudo && push!(args, "--privileged")
-    append!(args, ["--rootfs", config.rootfs, "--cd", config.cwd,
-                   "--uid", string(config.uid), "--gid", string(config.gid)])
-    config.persist === nothing || append!(args, ["--persist", config.persist])
-    config.tmpfs_size === nothing || append!(args, ["--tmpfs-size", config.tmpfs_size])
-    config.hostname === nothing || append!(args, ["--hostname", config.hostname])
-    for (dest, m) in all_mounts(config)
-        append!(args, operation(dest, m))
-    end
-    push!(args, "--")
-    append!(args, cmd.exec)
-
-    env = copy(config.env)
-    for var in something(cmd.env, String[])
-        name, value = split(var, '='; limit=2)
-        env[name] = value
-    end
-    env = sort!(["$(name)=$(value)" for (name, value) in env])
+    args, env = launcher_invocation(config, cmd)
+    pushfirst!(args, UserNSSandbox_jll.sandbox_path)
     if config.mode == :sudo
         # sudo adds variables of its own (`HOME`, `USER`, `SUDO_*`, ...), and sudo-rs doesn't
         # support `-E`, so set the environment with `env -i` instead.  The launcher reads
@@ -140,8 +160,7 @@ function command(config::SandboxConfig, cmd::Cmd)
                 "SUDO_UID=$(getuid())", "SUDO_GID=$(getgid())", args...]
         env = String[]
     end
-    return Cmd(Cmd(args); env, ignorestatus=cmd.ignorestatus, cpus=cmd.cpus,
-               detach=cmd.flags & Base.UV_PROCESS_DETACHED != 0)
+    return host_command(args, env, cmd)
 end
 
 """

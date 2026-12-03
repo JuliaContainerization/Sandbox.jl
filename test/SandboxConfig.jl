@@ -1,5 +1,8 @@
 using Test, Sandbox, Base.BinaryPlatforms
-using Sandbox: Devpts, CgroupView, default_mounts, all_mounts, command
+using Sandbox: Devpts, CgroupView, default_mounts, command, operation
+
+# The mounts, defaults included, in the order the launcher mounts them.
+all_mounts(config) = [Sandbox.active_defaults(config); config.mounts]
 
 # The launcher operations of `config` (without persist, tmpfs_size or hostname).
 operations(config) = (args = command(config, `/bin/true`).exec;
@@ -87,11 +90,13 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test "/dev/null" in defaults && "/dev/shm" in defaults && "/sys/fs/cgroup" in defaults
         # They come first, and a mount at or above one replaces it
         config = SandboxConfig(; rootfs, mounts=["/dev/shm" => Tmpfs(size="8G"), "/data" => Bind("/data")])
+        @test operations(config) == reduce(vcat, operation(dest, m) for (dest, m) in all_mounts(config))
         dests = first.(all_mounts(config))
         @test dests == [filter(!=("/dev/shm"), defaults); "/dev/shm"; "/data"]
         @test all_mounts(config)[end-1] == ("/dev/shm" => Tmpfs(size="8G"))
         config = SandboxConfig(; rootfs, mounts=["/dev" => Bind("/dev"; writable=true, devices=true)])
         @test first.(all_mounts(config)) == ["/sys", "/sys/fs/cgroup", "/dev"]
+        @test operations(config) == reduce(vcat, operation(dest, m) for (dest, m) in all_mounts(config))
         # Without defaults, only what is asked for
         config = SandboxConfig(; rootfs, defaults=false, mounts=["/dev/shm" => Tmpfs()])
         @test first.(all_mounts(config)) == ["/dev/shm"]
@@ -130,6 +135,39 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test cmd.exec[6:7] == ["SUDO_UID=$(Sandbox.getuid())", "SUDO_GID=$(Sandbox.getgid())"]
         @test "--privileged" in cmd.exec
         @test isempty(cmd.env)
+    end
+
+    @testset "launcher invocation" begin
+        # What a host that runs the launcher elsewhere (a VM, WSL2) builds on: host paths
+        # are mapped, and nothing else is, even where it looks the same
+        config = SandboxConfig(; rootfs="/h/root", cwd="/h/root", env=Dict("A" => "/h/root"),
+                               persist="/h/persist", mounts=[
+            "/h/b" => Bind("/h/b"; writable=true),
+            "/null" => Bind("/dev/null"; writable=true, devices=true),
+            "/o" => Overlay(["/h/top", "/h/base"]; readonly=true),
+            "/l" => Symlink("/h/root"),
+            "/sys" => Bind("/sys"),
+        ])
+        hostpath(path) = startswith(path, "/h/") ? "/vm/" * path[4:end] : "/vm" * path
+        args, env = Sandbox.launcher_invocation(config, setenv(`/h/root/x /h/b`, "B" => "/h/b");
+                                                 hostpath, persist="/run/sandbox/persist")
+        @test args[findfirst(==("--rootfs"), args)+1] == "/vm/root"
+        @test args[findfirst(==("--cd"), args)+1] == "/h/root"
+        @test args[findfirst(==("--persist"), args)+1] == "/run/sandbox/persist"
+        mounts = args[findfirst(==("--gid"), args)+2:findfirst(==("--"), args)-1]
+        # The default mounts' sources belong to the system that runs the launcher, while a
+        # bind of the same path in the config is a host path; the defaults below `/sys`
+        # are replaced
+        i = findfirst(==("--dev-bind"), mounts)
+        @test mounts[i+1:i+2] == ["/dev/null", "/dev/null"]
+        @test "--cgroup" ∉ mounts && count(==("/sys"), mounts) == 1
+        @test mounts[end-16:end] == ["--bind", "/vm/b", "/h/b",
+                                     "--dev-bind", "/vm/dev/null", "/null",
+                                     "--overlay-src", "/vm/base", "--ro-overlay", "/vm/top", "/o",
+                                     "--symlink", "/h/root", "/l",
+                                     "--ro-bind", "/vm/sys", "/sys"]
+        @test args[findfirst(==("--"), args)+1:end] == ["/h/root/x", "/h/b"]
+        @test env == ["A=/h/root", "B=/h/b"]
     end
 
     @testset "errors" begin
