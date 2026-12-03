@@ -358,6 +358,8 @@ struct relay {
   char buf[65536];
   size_t len, off;
   uint32_t chunk_left;            // of the chunk being read
+  uint32_t header;                // the next chunk's length, as far as it has come
+  size_t header_len;
   int64_t credit;                 // what the host takes yet, for output
   bool eof, done;                 // `from` has ended; and everything has been written
   bool end_chunk;                 // an empty chunk is to follow what is buffered
@@ -372,10 +374,15 @@ static void relay_read(struct relay *r) {
   r->len = r->off = 0;
   if (r->chunked_from) {
     if (r->chunk_left == 0) {
-      uint32_t len;
-      if (read_all(r->from, &len, 4)) { r->eof = true; return; }  // lost the host
-      if (len == 0) { r->eof = true; return; }
-      r->chunk_left = len;
+      ssize_t n = read(r->from, (char *)&r->header + r->header_len, 4 - r->header_len);
+      if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        return;
+      if (n <= 0) { r->eof = true; return; }  // lost the host
+      if ((r->header_len += n) < 4)
+        return;
+      r->header_len = 0;
+      if (r->header == 0) { r->eof = true; return; }
+      r->chunk_left = r->header;
     }
     ssize_t n = read(r->from, r->buf, r->chunk_left < sizeof(r->buf) ? r->chunk_left : sizeof(r->buf));
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
@@ -534,9 +541,6 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid, bool tty) {
     relays[2].eof = relays[2].end_chunk = true;
     relay_write(&relays[2]);
   }
-  // Reading stdin in chunks needs whole lengths, which `read_all` gets by blocking.
-  fcntl(stream_in, F_SETFL, fcntl(stream_in, F_GETFL) & ~O_NONBLOCK);
-
   int status = 0;
   bool exited = false;
   char *data;
