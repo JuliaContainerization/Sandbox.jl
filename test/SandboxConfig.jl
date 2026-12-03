@@ -5,7 +5,7 @@ using Sandbox: Devpts, CgroupView, default_mounts, command, operation
 all_mounts(config) = [Sandbox.active_defaults(config); config.mounts]
 
 # The launcher operations of `config` (without persist, tmpfs_size or hostname).
-operations(config) = (args = command(config, `/bin/true`).exec;
+operations(config) = (args = first(Sandbox.launcher_invocation(config, `/bin/true`));
                       args[findfirst(==("--gid"), args)+2:findfirst(==("--"), args)-1])
 
 @testset "SandboxConfig" begin
@@ -102,7 +102,7 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test first.(all_mounts(config)) == ["/dev/shm"]
     end
 
-    @testset "command" begin
+    Sys.islinux() && @testset "command" begin
         config = SandboxConfig(; rootfs, env=Dict("A" => "1", "B" => "2"), cwd="/work", uid=1, gid=2,
                                hostname="sandy", persist="/persist", tmpfs_size="2G", verbose=true)
         cmd = command(config, setenv(`/bin/echo hi`, "B" => "3", "C" => "4"))
@@ -135,6 +135,46 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test cmd.exec[6:7] == ["SUDO_UID=$(Sandbox.getuid())", "SUDO_GID=$(Sandbox.getgid())"]
         @test "--privileged" in cmd.exec
         @test isempty(cmd.env)
+    end
+
+    Sys.isapple() && @testset "command (VM)" begin
+        config = SandboxConfig(; rootfs, env=Dict("A" => "1", "B" => "2"), cwd="/work", uid=1, gid=2,
+                               persist="/persist", verbose=true, mounts=[
+            "/r" => Bind("/src/r"), "/w" => Bind("/src/w"; writable=true), "/also" => Bind("/src/r"),
+            "/o" => Overlay(["/src/top", "/rootfs"]), "/t" => Tmpfs()])
+        cmd = command(config, setenv(`/bin/echo hi`, "B" => "3", "C" => "4"))
+        args = cmd.exec
+        @test args[1] == Sandbox.SandboxVM_jll.sandbox_vm_path
+        sep = findfirst(==("--"), args)
+        helper, launcher = args[2:sep-1], args[sep+1:end]
+        @test helper[1:4] == ["--guest", Sandbox.SandboxVM_jll.guest, "--verbose", "--persist"]
+        @test helper[5] == "/persist"
+        # Each host path is shared once, writable only for a writable bind, and the
+        # launcher gets the paths of the shares in the VM
+        @test helper[6:end] == ["--share", "s1=/rootfs", "--share", "s2=/src/r", "--rw-share", "s3=/src/w",
+                                "--share", "s4=/src/top",
+                                "--env", "A=1", "--env", "B=3", "--env", "C=4"]
+        @test launcher[findfirst(==("--rootfs"), launcher)+1] == "/mnt/s1"
+        @test launcher[findfirst(==("--persist"), launcher)+1] == Sandbox.VM_PERSIST_DIR
+        @test "--verbose" in launcher
+        @test launcher[end-2:end] == ["--", "/bin/echo", "hi"]
+        @test ["--ro-bind", "/mnt/s2", "/r"] ⊆ launcher && ["--bind", "/mnt/s3", "/w"] ⊆ launcher
+        @test ["--overlay-src", "/mnt/s1", "--overlay", "/mnt/s4", "/o"] ⊆ launcher
+        # The command's environment goes to the launcher; the helper's own is where its
+        # libraries and temporary files are
+        @test all(var -> startswith(var, "DYLD_FALLBACK_LIBRARY_PATH=") || startswith(var, "TMPDIR="), cmd.env)
+
+        # Execution flags carry over
+        cmd = command(config, Cmd(`/bin/true`; ignorestatus=true, detach=true, cpus=UInt16[0]))
+        @test cmd.ignorestatus
+        @test cmd.flags & Base.UV_PROCESS_DETACHED != 0
+        @test cmd.cpus == UInt16[0]
+        @test_throws ArgumentError command(config, Cmd(`/bin/true`; dir="/tmp"))
+
+        # No sudo, and no emulation yet
+        @test_throws ArgumentError command(SandboxConfig(; rootfs, mode=:sudo), `/bin/true`)
+        @test_throws ArgumentError command(SandboxConfig(; rootfs, multiarch=[Platform("x86_64", "linux")]), `/bin/true`)
+        @test command(SandboxConfig(; rootfs, multiarch=[Platform("aarch64", "linux")]), `/bin/true`) isa Cmd
     end
 
     @testset "launcher invocation" begin

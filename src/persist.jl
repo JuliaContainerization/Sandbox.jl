@@ -52,8 +52,8 @@ end
     Sandbox.remove_persist(dir; mode=:userns)
 
 Removes the persist directory `dir`, which no sandbox may be using.  What a sandbox keeps
-in it is specific to the platform.  On Linux, overlayfs leaves directories in it that
-can't be read (mode 000), so this gives everything in it to the user to remove, including the files that hard links in it share with others (which only
+in it is specific to the platform: on macOS, a disk image.  On Linux, overlayfs leaves
+directories in it that can't be read (mode 000), so this gives everything in it to the user to remove, including the files that hard links in it share with others (which only
 the host can put there).  In `:sudo` mode, its directories belong to root, so this uses
 `sudo` then.
 """
@@ -64,7 +64,10 @@ function remove_persist(dir::AbstractString; mode::Symbol=:userns)
     isempty(path) && throw(ArgumentError("persist directory \"$(dir)\" is empty or the root"))
     islink(path) && throw(ArgumentError("persist directory \"$(dir)\" is a symlink"))
     dir = path
-    if mode == :sudo
+    if Sys.isapple()
+        # a disk image of the VM, which belongs to the user
+        rm(dir; recursive=true)
+    elseif mode == :sudo
         run(`sudo rm -rf -- $(dir)`)
     else
         run(`chmod -R u+rwX -- $(dir)`)

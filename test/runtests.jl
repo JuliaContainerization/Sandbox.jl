@@ -37,11 +37,19 @@ using Test, Sandbox, Scratch
 
 # Ensure that the sandbox is coming from where we expect.
 UserNSSandbox_jll = Sandbox.UserNSSandbox_jll
-@info("Testing with launcher", UserNSSandbox_jll.sandbox_path)
-if should_build_local_sandbox
-    @test startswith(UserNSSandbox_jll.sandbox_path, Scratch.scratch_dir())
+if Sys.islinux()
+    @info("Testing with launcher", UserNSSandbox_jll.sandbox_path)
+    if should_build_local_sandbox
+        @test startswith(UserNSSandbox_jll.sandbox_path, Scratch.scratch_dir())
+    else
+        @test any(startswith(UserNSSandbox_jll.sandbox_path, joinpath(d, "artifacts")) for d in DEPOT_PATH)
+    end
 else
-    @test any(startswith(UserNSSandbox_jll.sandbox_path, joinpath(d, "artifacts")) for d in DEPOT_PATH)
+    SandboxVM_jll = Sandbox.SandboxVM_jll
+    @info("Testing with the VM helper", SandboxVM_jll.sandbox_vm_path, SandboxVM_jll.guest)
+    if should_build_local_sandbox
+        @test startswith(SandboxVM_jll.sandbox_vm_path, Scratch.scratch_dir())
+    end
 end
 
 # The modes the host supports: unprivileged unless we are root (which hides what an
@@ -51,7 +59,7 @@ if Sandbox.getuid() == 0
 end
 candidate_modes = Symbol[]
 Sandbox.getuid() != 0 && push!(candidate_modes, :userns)
-Sys.which("sudo") !== nothing && success(`sudo -k -n true`) && push!(candidate_modes, :sudo)
+Sys.islinux() && Sys.which("sudo") !== nothing && success(`sudo -k -n true`) && push!(candidate_modes, :sudo)
 rootfs_dir = Sandbox.debian_rootfs()
 sandbox_works(mode) = success(pipeline(Sandbox.command(SandboxConfig(; rootfs=rootfs_dir, mode), `/bin/true`);
                                        stdout=devnull, stderr=devnull))
@@ -93,9 +101,11 @@ if isdefined(Test, :detect_closure_boxes)
 end
 include("utils.jl")
 include("SandboxConfig.jl")
-include("Launcher.jl")
+# The launcher's own command line, nesting and multiarch need a Linux host.
+Sys.islinux() && include("Launcher.jl")
 include("Sandbox.jl")
 include("Isolation.jl")
 include("Lifecycle.jl")
-include("Nesting.jl")
-include("Multiarch.jl")
+Sys.islinux() && include("Nesting.jl")
+Sys.islinux() && include("Multiarch.jl")
+Sys.isapple() && include("VM.jl")

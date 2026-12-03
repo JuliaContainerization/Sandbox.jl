@@ -3,7 +3,8 @@
 # change can only be tested with a local build.  Like LLVM.jl's `deps/build_ci.jl`, this
 # compares the date of the last commit to the launcher's sources with that of the JLL's tag.
 
-const LAUNCHER_SOURCES = ["*.c", "*.h", "Makefile"]
+# What UserNSSandbox_jll builds: the launcher, and the init of the macOS VM
+const LAUNCHER_SOURCES = ["userns_*.c", "userns_*.h", "sandbox_init.c", "vm_protocol.h", "Makefile"]
 
 """
     launcher_changed_since(jll_version) -> Bool

@@ -10,12 +10,15 @@ function sandbox_sh(mode, script; mounts=Pair{String,Sandbox.Mount}[], env=Dict{
     return success(p), out, err
 end
 
-host_cgroup2 = any(eachline("/proc/self/mounts")) do line
+# (on macOS, the launcher runs in a VM, whose cgroups and /sys these tests can't see)
+host_cgroup2 = Sys.islinux() && any(eachline("/proc/self/mounts")) do line
     fields = split(line)
     return fields[2] == "/sys/fs/cgroup" && fields[3] == "cgroup2"
 end
-host_sys_submounts = any(l -> startswith(split(l)[2], "/sys/"), eachline("/proc/self/mounts"))
+host_sys_submounts = Sys.islinux() && any(l -> startswith(split(l)[2], "/sys/"), eachline("/proc/self/mounts"))
 host_cgroup_dir() = "/sys/fs/cgroup" * replace(readline("/proc/self/cgroup"), r"^0::" => "")
+# Whether the Linux system that runs the launcher has cgroup2: the VM's on macOS has
+launcher_cgroup2 = Sys.isapple() || host_cgroup2
 
 # A cgroup delegated to us, laid out like a job scheduler's: the scheduler in `sup/`, the
 # sandbox in `job/`, another job in `other/`.  Needs a systemd user manager, and nsdelegate
@@ -107,7 +110,8 @@ for mode in modes
         @testset "no host processes below /proc" begin
             # The procfs of the command's PID namespace is its own to unmount, which must
             # not reveal a procfs of the host's
-            host_init = replace(read("/proc/1/cmdline", String), '\0' => ' ')
+            host_init = Sys.islinux() ? replace(read("/proc/1/cmdline", String), '\0' => ' ') :
+                        "/init.krun "  # the VM's
             ok, out, err = sandbox_sh(mode, "umount /proc && tr '\\0' ' ' < /proc/1/cmdline")
             @test ok
             @test !isempty(out)
@@ -223,7 +227,7 @@ for mode in modes
                     """)
                 @test ok
                 lines = split(out, '\n')
-                @test lines[1] != readlink("/proc/self/ns/ipc")
+                Sys.islinux() && @test lines[1] != readlink("/proc/self/ns/ipc")
                 @test lines[2] == "tmpfs"
                 @test lines[3] == "1777"
                 @test lines[4] == ""
@@ -249,8 +253,8 @@ for mode in modes
                 """)
             @test ok
             lines = split(out, '\n')
-            @test lines[1] != readlink("/proc/self/ns/cgroup")
-            if host_cgroup2
+            Sys.islinux() && @test lines[1] != readlink("/proc/self/ns/cgroup")
+            if launcher_cgroup2
                 @test lines[2] == "0::/"
                 @test lines[3] == "cgroup2fs"
                 fstype, options = split(lines[4])
@@ -258,7 +262,7 @@ for mode in modes
                 @test "ro" in split(options, ',')
                 # The view is rooted at the cgroup the sandbox was started in, which for
                 # the :userns mode is ours.
-                if mode == :userns
+                if mode == :userns && Sys.islinux()
                     @test Set(split(lines[5])) == Set(readdir(host_cgroup_dir()))
                 end
 
@@ -296,8 +300,9 @@ for mode in modes
             # user namespace, mounting things of our own, including a procfs for our PID
             # namespace (as a nested sandbox in privileged mode does), and setting the
             # hostname.
-            all_caps = string((UInt64(1) << (parse(Int, readchomp("/proc/sys/kernel/cap_last_cap")) + 1)) - 1;
-                              base=16, pad=16)
+            cap_last_cap = Sys.islinux() ? readchomp("/proc/sys/kernel/cap_last_cap") :
+                           sandbox_sh(mode, "cat /proc/sys/kernel/cap_last_cap")[2]
+            all_caps = string((UInt64(1) << (parse(Int, cap_last_cap) + 1)) - 1; base=16, pad=16)
             ok, out, err = sandbox_sh(mode, """
                 id -u
                 grep CapEff /proc/self/status | cut -f2

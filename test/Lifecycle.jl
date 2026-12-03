@@ -112,7 +112,8 @@ for mode in modes
             @test lifecycle_run(mode, `/bin/true`; mounts).exitcode == 125
         end
 
-        @testset "killing the launcher kills the sandbox" begin
+        # (on macOS, the VM is part of the helper's process, which test/VM.jl kills)
+        Sys.islinux() && @testset "killing the launcher kills the sandbox" begin
             # `@testset` seeds the RNG, so it would give each mode the same token
             token = string(1_000_000 + time_ns() % 1_000_000)
             sudo = mode == :sudo ? ["sudo"] : String[]
@@ -161,7 +162,8 @@ for mode in modes
         end
 
         # Under sudo, the launcher would be on a terminal of sudo's
-        if mode == :userns &&
+        # (`cc` builds a program for the host, which on macOS doesn't run in the sandbox)
+        if mode == :userns && Sys.islinux() &&
            all(exe -> Sys.which(exe) !== nothing, ("bash", "script", "timeout", "cc"))
             @testset "terminal signals" begin
                 mktempdir() do dir
