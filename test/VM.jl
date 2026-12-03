@@ -167,6 +167,13 @@ end
         err = take!(err)
         @test length(err) == 4_000_000
         @test split(String(take!(out)))[1] == bytes2hex(sha256(err))
+        # The same with the VM's console on stderr too
+        out, err = IOBuffer(), IOBuffer()
+        script = "head -c 4000000 /dev/zero | tee /dev/stderr | wc -c"
+        @test success(pipeline(command(vm_config(; verbose=true), `/bin/sh -c $(script)`);
+                               stdout=out, stderr=err))
+        @test strip(String(take!(out))) == "4000000"
+        @test count(iszero, take!(err)) == 4_000_000
         # A reader that stops early ends the command, which gets SIGPIPE
         p = open(command(vm_config(), `/usr/bin/yes`), "r")
         @test readline(p) == "y"
