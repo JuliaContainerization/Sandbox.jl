@@ -271,6 +271,21 @@ int forwarded_signals[] = {
   SIGWINCH
 };
 
+// The init of a PID namespace never gets a signal it has no handler for: the kernel
+// discards it.  So the launcher blocks the forwarded signals before it starts the
+// sandbox's processes, which inherit that, and each unblocks them once it forwards them.
+// A blocked signal waits until then instead of being discarded.
+sigset_t original_sigmask;
+
+void block_forwarded_signals() {
+  sigset_t set;
+  sigemptyset(&set);
+  for (int idx=0; idx<sizeof(forwarded_signals)/sizeof(int); idx++) {
+    sigaddset(&set, forwarded_signals[idx]);
+  }
+  check(0 == sigprocmask(SIG_BLOCK, &set, &original_sigmask));
+}
+
 void setup_signal_forwarding() {
   struct sigaction sa = {0};
   sa.sa_sigaction = signal_passthrough;
@@ -279,6 +294,7 @@ void setup_signal_forwarding() {
   for (int idx=0; idx<sizeof(forwarded_signals)/sizeof(int); idx++) {
     check(0 == sigaction(forwarded_signals[idx], &sa, NULL));
   }
+  check(0 == sigprocmask(SIG_SETMASK, &original_sigmask, NULL));
 }
 
 /**** User namespaces *****

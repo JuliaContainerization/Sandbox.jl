@@ -15,8 +15,8 @@ for mode in modes
             out = read(pipeline(command(config(), `/bin/sh -c "echo 'ignore me'; echo 'pick this up foo'"`),
                                 command(config(), `/bin/grep foo`)), String)
             @test out == "pick this up foo\n"
-            # Other fds than the standard ones (which sudo closes)
-            if mode == :userns
+            # Other fds than the standard ones (which sudo closes, and which don't reach a VM)
+            if mode == :userns && Sys.islinux()
                 buf = IOBuffer()
                 @test success(Base.CmdRedirect(command(config(), `/bin/sh -c "echo hello >&3"`), buf, 3))
                 @test String(take!(buf)) == "hello\n"
@@ -63,7 +63,15 @@ for mode in modes
             end
         end
 
-        @testset "devices" begin
+        Sys.isapple() && @testset "devices" begin
+            # The VM has devices of its own, but can't reach the host's
+            p, out, err = sandbox_run(config(; mounts=["/null" => Bind("/dev/null"; writable=true, devices=true)]),
+                                      `/bin/true`)
+            @test p.exitcode == 125
+            @test occursin("only directories and regular files can be shared", err)
+            @test success(run(config(), `/bin/sh -c "echo > /dev/null"`))
+        end
+        Sys.islinux() && @testset "devices" begin
             # Device nodes only work in binds that ask for them, such as the default ones
             p, out, err = sandbox_run(config(; mounts=["/null" => Bind("/dev/null"; writable=true)]),
                                       `/bin/sh -c "echo > /null"`)
@@ -272,6 +280,12 @@ end
         @test !Sandbox.probe_persist(dir; rootfs=joinpath(dir, "nope"), mode)
         @test isempty(readdir(dir))
         rm(dir)
+    end
+    # A sandboxed CI job names where they go
+    mktempdir() do parent
+        dir = withenv(Sandbox.scratch_persist_dir, "SANDBOX_PERSISTENCE_DIR" => joinpath(parent, "p"))
+        @test dirname(dir) == joinpath(parent, "p")
+        @test isdir(dir)
     end
 
     # What overlayfs and the sandbox leave behind can be removed, and nothing is

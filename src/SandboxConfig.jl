@@ -28,9 +28,10 @@ What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command int
 - `tmpfs_size`: the size of that tmpfs, `"1G"` by default.
 - `mode`: `:userns` sets up the sandbox in a user namespace, without privileges.  `:sudo`
   sets it up as root, through `sudo`, for kernels that don't allow an overlay in a user
-  namespace; the command still runs as the calling user.
+  namespace; the command still runs as the calling user.  On macOS, where the sandbox
+  runs in a VM, only `:userns`.
 - `multiarch`: platforms whose executables the sandbox should be able to run, through
-  QEMU.  [`Sandbox.register_multiarch`](@ref) registers what that needs with the kernel
+  QEMU (on macOS, none yet but the Mac's own, aarch64).  [`Sandbox.register_multiarch`](@ref) registers what that needs with the kernel
   (`run` does so itself).
 - `verbose`: have the launcher tell what it sets up.
 
@@ -153,8 +154,9 @@ for `config.multiarch` (see [`Sandbox.register_multiarch`](@ref)).
 function command(config::SandboxConfig, cmd::Cmd)
     isempty(cmd.dir) ||
         throw(ArgumentError("the working directory in the sandbox is the config's `cwd`, not the command's `dir`"))
+    Sys.isapple() && return vm_command(config, cmd)
     UserNSSandbox_jll.is_available() ||
-        error("Sandbox.jl needs a Linux host; on macOS or Windows, run it in a Linux VM or in WSL2")
+        error("Sandbox.jl needs a Linux or macOS host; on Windows, run it in WSL2")
     args, env = launcher_invocation(config, cmd)
     pushfirst!(args, UserNSSandbox_jll.sandbox_path)
     if config.mode == :sudo
@@ -176,6 +178,8 @@ sandbox.  Shorthand for `run(Sandbox.command(config, cmd); wait)` after
 [`Sandbox.register_multiarch(config)`](@ref Sandbox.register_multiarch).
 """
 function Base.run(config::SandboxConfig, cmd::Cmd; wait::Bool=true)
+    # the command first, which rejects what the host can't run (on macOS, other architectures)
+    sandboxed = command(config, cmd)
     register_multiarch(config)
-    return run(command(config, cmd); wait)
+    return run(sandboxed; wait)
 end

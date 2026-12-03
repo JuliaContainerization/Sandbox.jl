@@ -878,6 +878,7 @@ static int sandbox_main(int sandbox_argc, char **sandbox_argv, int *parent_pipe)
       }
       fprintf(stderr, "\n");
     }
+    sigprocmask(SIG_SETMASK, &original_sigmask, NULL);
     execve(sandbox_argv[0], sandbox_argv, environ);
     int exec_errno = errno;
     fprintf(stderr, "ERROR: Failed to run %s: %d (%s)\n", sandbox_argv[0], exec_errno, strerror(exec_errno));
@@ -990,6 +991,7 @@ int main(int sandbox_argc, char **sandbox_argv) {
   // private hostname, IPC and cgroup namespaces.
   int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC |
                     CLONE_NEWCGROUP | SIGCHLD;
+  block_forwarded_signals();
   if ((child_pid = syscall(SYS_clone, clone_flags, 0, 0, 0, 0)) == 0) {
     // If we're in here, we have become the "child" process, within the container.
 

@@ -2,8 +2,9 @@
 
 ## 3.0
 
-Sandbox.jl 3 is for Linux hosts with user namespaces.  A `SandboxConfig` describes the
-sandbox, and `Sandbox.command(config, cmd)` returns the `Cmd` that runs `cmd` in it: there
+Sandbox.jl 3 is for Linux hosts with user namespaces, and for Macs with Apple silicon
+(macOS 14 or later), where it runs each sandbox in a Linux VM (#179).  A `SandboxConfig`
+describes the sandbox, and `Sandbox.command(config, cmd)` returns the `Cmd` that runs `cmd` in it: there
 are no executors anymore, and running, redirecting and waiting are Base's.
 
 The launcher's command line changed, so Sandbox.jl 3 requires the exact UserNSSandbox_jll
@@ -13,8 +14,18 @@ Sandbox.jl 3 sandbox.
 The Docker executor, which 2.x used where user namespaces were unavailable, is gone.  It
 never worked on Windows (#145).  On macOS it baked overlays into an image, but didn't
 support read-only overlays, the tmpfs size or overlays of several directories, and
-persisted by committing the container.  On macOS or Windows, run Sandbox.jl in a Linux VM
-or in WSL2 (#178, #179).
+persisted by committing the container.  On macOS, Sandbox.jl 3 runs the Linux launcher in
+a VM of its own instead, with all of the config, and with a terminal when run from one.
+On Windows, run Sandbox.jl in WSL2 (#178).
+
+What only the Docker executor could do is gone with it:
+
+- Intel Macs, and hosts with Docker but without user namespaces.
+- Executables for another architecture than the host's, which Docker Desktop emulates: on
+  a Mac, an x86_64 rootfs doesn't run.
+
+BinaryBuilder.jl (as opposed to BinaryBuilder2) is unaffected: BinaryBuilderBase doesn't
+use Sandbox.jl, and runs builds on macOS with a Docker runner of its own.
 
 ### Upgrading
 
@@ -116,4 +127,4 @@ println(io, "exec /usr/bin/env ", Base.shell_escape(c.env...), " ",
 ```
 
 Inside an agent's job, its `persist` directory goes in `/persist`
-(`SANDBOX_PERSISTENCE_DIR`): `persist=mktempdir(ENV["SANDBOX_PERSISTENCE_DIR"])`.
+(`SANDBOX_PERSISTENCE_DIR`), which `Sandbox.scratch_persist_dir()` honours.
