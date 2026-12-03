@@ -209,8 +209,9 @@ static int send_message(uint8_t type, const char *data, uint32_t len) {
 }
 
 // The standard streams, one thread each.  `complete` says that an output stream ended
-// with its end chunk, rather than with a lost connection.
-struct stream { int fd, conn; char kind; pthread_t thread; bool complete; };
+// with its end chunk, rather than with a lost connection, and `error` is why writing it
+// failed, other than its reader being gone.
+struct stream { int fd, conn; char kind; pthread_t thread; bool complete; int error; };
 
 // Tells the guest that `n` more bytes of an output stream are through.
 static void credit(struct stream *s, uint32_t n) {
@@ -258,7 +259,10 @@ static void *relay(void *arg) {
         goto done;
       len -= n;
       if (writing && write_all(s->fd, buf, n)) {
-        // The reader is gone: the guest closes the command's end of the pipe.
+        // The guest closes the command's end of the pipe.  That is all when the reader
+        // is gone, as on Linux; another error fails the run.
+        if (errno != EPIPE)
+          __atomic_store_n(&s->error, errno, __ATOMIC_RELAXED);
         writing = false;
         send_message(VM_MSG_CLOSED, &s->kind, 1);
       }
@@ -426,6 +430,12 @@ static void *control(void *arg) {
         pthread_join(streams[2].thread, NULL);
         if (!(streams[1].complete && streams[2].complete))
           die("lost some of the command's output");
+      }
+      // (a stream may still be relayed, if the wait ended early)
+      for (int k = 1; k < 3; k++) {
+        int error = __atomic_load_n(&streams[k].error, __ATOMIC_RELAXED);
+        if (error)
+          die("writing %s: %s", k == 1 ? "stdout" : "stderr", strerror(error));
       }
       have_status = true;
       if (sig)

@@ -218,6 +218,15 @@ end
         close(p)
         @test timedwait(() -> !process_running(p), 10) == :ok
         @test p.termsignal == Base.SIGPIPE
+        # Output that can't be written for another reason fails the run
+        mktemp() do path, io
+            err = IOBuffer()
+            p = open(path, "r") do readonly
+                run(pipeline(ignorestatus(command(vm_config(), `/bin/echo hi`)); stdout=readonly, stderr=err))
+            end
+            @test p.exitcode == 125
+            @test occursin("sandbox: writing stdout: Bad file descriptor", String(take!(err)))
+        end
         # Output that nobody reads doesn't keep a signal from ending the command
         p = open(command(vm_config(), `/usr/bin/yes`), "r")
         sleep(1)
