@@ -127,8 +127,7 @@ static int write_all(int fd, const void *buf, size_t len) {
     ssize_t n = write(fd, (const char *)buf + done, len - done);
     if (n < 0 && errno == EINTR)
       continue;
-    // libkrun makes the console's output non-blocking, and with --verbose that is our
-    // stderr, which shares the flag with the command's stderr
+    // Whoever shares our output's open file description may have made it non-blocking
     if (n < 0 && errno == EAGAIN) {
       struct pollfd p = {fd, POLLOUT, 0};
       poll(&p, 1, -1);
@@ -578,8 +577,10 @@ int main(int argc, char **argv) {
 
   // The guest's console is for the kernel and the init's own messages.
   CHECK(krun_disable_implicit_console(ctx));
+  // Without descriptors, libkrun logs the console, as it does when they aren't terminals:
+  // it would make a terminal raw and non-blocking, and leave it so when we exit.
   if (verbose)
-    CHECK(krun_add_virtio_console_default(ctx, -1, 2, 2));
+    CHECK(krun_add_virtio_console_default(ctx, -1, -1, -1));
 
   if (persist_kind != VM_PERSIST_NONE)
     CHECK(krun_add_disk2(ctx, "persist", persist_kind == VM_PERSIST_NEW ? persist_new : persist_image,
