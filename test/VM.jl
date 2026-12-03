@@ -83,6 +83,28 @@ end
         finally
             remove_persist(persist, :userns)
         end
+
+        # As on Linux, a missing directory is created
+        parent = new_persist_dir()
+        try
+            persist = joinpath(parent, "a", "b")
+            @test success(vm_run(`/bin/true`; persist)[1])
+            @test readdir(persist) == ["state.img"]
+            # An image that isn't a file is an error, and so is a directory whose image
+            # paths would be too long
+            rm(joinpath(persist, "state.img"))
+            mkdir(joinpath(persist, "state.img"))
+            q, out, err = vm_run(`/bin/true`; persist)
+            @test q.exitcode == 125
+            @test occursin("isn't a file", err)
+            persist = mkpath(joinpath(parent, "x"^200, "x"^200, "x"^200, "x"^200,
+                                      "x"^(1012 - length(parent) - 4 * 201 - 1)))
+            q, out, err = vm_run(`/bin/true`; persist)
+            @test q.exitcode == 125
+            @test occursin("too long a path", err)
+        finally
+            remove_persist(parent, :userns)
+        end
     end
 
     @testset "killed while formatting, after $(delay) s" for delay in (0.0, 0.1, 0.2, 0.3)

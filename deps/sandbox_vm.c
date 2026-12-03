@@ -432,8 +432,12 @@ static void *control(void *arg) {
   }
 }
 
-// Locks the persist directory for this run, and prepares its image.
+// Locks the persist directory for this run, creating it as the launcher does on Linux,
+// and prepares its image.
 static uint8_t open_persist(const char *dir) {
+  int err = mkpath_np(dir, 0777);
+  if (err && err != EEXIST)
+    die("can't create the persist directory %s: %s", dir, strerror(err));
   persist_dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (persist_dir_fd < 0)
     die("can't open the persist directory %s: %s", dir, strerror(errno));
@@ -442,10 +446,17 @@ static uint8_t open_persist(const char *dir) {
       die("the persist directory %s is in use by another sandbox", dir);
     die("can't lock the persist directory %s: %s", dir, strerror(errno));
   }
-  snprintf(persist_image, sizeof(persist_image), "%s/state.img", dir);
-  snprintf(persist_new, sizeof(persist_new), "%s/state.img.new", dir);
-  if (access(persist_image, F_OK) == 0)
+  if ((size_t)snprintf(persist_image, sizeof(persist_image), "%s/state.img", dir) >= sizeof(persist_image) ||
+      (size_t)snprintf(persist_new, sizeof(persist_new), "%s/state.img.new", dir) >= sizeof(persist_new))
+    die("the persist directory %s has too long a path", dir);
+  struct stat st;
+  if (stat(persist_image, &st) == 0) {
+    if (!S_ISREG(st.st_mode))
+      die("%s isn't a file", persist_image);
     return VM_PERSIST_EXISTING;
+  }
+  if (errno != ENOENT)
+    die("can't use %s: %s", persist_image, strerror(errno));
   // A new image is formatted under another name, so that a run killed before it is
   // formatted leaves nothing that later runs would take for an image.
   if (unlink(persist_new) && errno != ENOENT)

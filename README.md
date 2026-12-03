@@ -85,13 +85,13 @@ run(config, `/usr/bin/curl --version`)
 Sandbox.remove_persist(persist)
 ```
 
-The directory is yours: Sandbox.jl creates what it needs in it, and only one sandbox at
-a time may use it.  On Linux, that is overlayfs's directories (`upper/` and `work/`, with
-a subdirectory per overlay, and `xattrs`), so the directory must be on a filesystem that
-can hold an upper layer (not ZFS, nor another overlayfs, such as the root of a sandbox).
-On macOS, it is a disk image, `state.img`, sparse, of up to 256 GiB.
-`Sandbox.remove_persist` removes the directory, including the work directories that
-overlayfs makes unreadable.
+Give it a directory of its own: Sandbox.jl creates the directory and what it needs in it,
+and only one sandbox at a time may use it.  On Linux, that is overlayfs's directories
+(`upper/` and `work/`, with a subdirectory per overlay, and `xattrs`), so the directory
+must be on a filesystem that can hold an upper layer (not ZFS, nor another overlayfs, such
+as the root of a sandbox).  On macOS, it is a disk image, `state.img`, sparse, of up to
+256 GiB, which a first run makes as `state.img.new`.  `Sandbox.remove_persist` removes the
+directory, including the work directories that overlayfs makes unreadable.
 
 ## Privileges
 
