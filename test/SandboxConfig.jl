@@ -144,14 +144,14 @@ operations(config) = (args = first(Sandbox.launcher_invocation(config, `/bin/tru
             "/o" => Overlay(["/src/top", "/rootfs"]), "/t" => Tmpfs()])
         cmd = command(config, setenv(`/bin/echo hi`, "B" => "3", "C" => "4"))
         args = cmd.exec
-        @test args[1] == Sandbox.SandboxVM_jll.sandbox_vm_path
+        @test args[1] == joinpath(Sandbox.vz_dir(), "sandbox_vz")
         sep = findfirst(==("--"), args)
         helper, launcher = args[2:sep-1], args[sep+1:end]
-        @test helper[1:4] == ["--guest", Sandbox.SandboxVM_jll.guest, "--verbose", "--persist"]
-        @test helper[5] == "/persist"
+        @test helper[1:5] == ["--guest", Sandbox.vz_dir(), "--network", "--verbose", "--persist"]
+        @test helper[6] == "/persist"
         # Each host path is shared once, writable only for a writable bind, and the
         # launcher gets the paths of the shares in the VM
-        @test helper[6:end] == ["--share", "s1=/rootfs", "--share", "s2=/src/r", "--rw-share", "s3=/src/w",
+        @test helper[7:end] == ["--share", "s1=/rootfs", "--share", "s2=/src/r", "--rw-share", "s3=/src/w",
                                 "--share", "s4=/src/top",
                                 "--env", "A=1", "--env", "B=3", "--env", "C=4"]
         @test launcher[findfirst(==("--rootfs"), launcher)+1] == "/mnt/s1"
@@ -160,9 +160,8 @@ operations(config) = (args = first(Sandbox.launcher_invocation(config, `/bin/tru
         @test launcher[end-2:end] == ["--", "/bin/echo", "hi"]
         @test ["--ro-bind", "/mnt/s2", "/r"] ⊆ launcher && ["--bind", "/mnt/s3", "/w"] ⊆ launcher
         @test ["--overlay-src", "/mnt/s1", "--overlay", "/mnt/s4", "/o"] ⊆ launcher
-        # The command's environment goes to the launcher; the helper's own is where its
-        # libraries and temporary files are
-        @test all(var -> startswith(var, "DYLD_FALLBACK_LIBRARY_PATH=") || startswith(var, "TMPDIR="), cmd.env)
+        # The command's environment goes to the launcher, not to the helper
+        @test isempty(cmd.env)
 
         # Execution flags carry over
         cmd = command(config, Cmd(`/bin/true`; ignorestatus=true, detach=true, cpus=UInt16[0]))

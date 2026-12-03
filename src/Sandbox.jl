@@ -1,6 +1,6 @@
 module Sandbox
 
-using Base.BinaryPlatforms, LazyArtifacts, Scratch, UserNSSandbox_jll, SandboxVM_jll
+using Base.BinaryPlatforms, LazyArtifacts, Scratch, UserNSSandbox_jll
 
 export SandboxConfig, Bind, Overlay, Tmpfs, Symlink
 
