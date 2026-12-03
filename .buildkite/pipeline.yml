@@ -1,0 +1,25 @@
+# Tests the macOS backend, which needs Apple silicon, on bare-metal Macs. Linux is
+# tested on GitHub Actions (.github/workflows/ci.yml).
+steps:
+  - label: ":julia: Julia {{matrix.julia}} - macOS aarch64"
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "{{matrix.julia}}"
+      - JuliaCI/julia-test#v1: ~
+      - JuliaCI/julia-coverage#v1:
+          dirs:
+            - src
+    agents:
+      queue: "test"
+      os: "macos"
+      arch: "aarch64"
+    env:
+      # see test/runtests.jl
+      SANDBOX_BUILD_LOCAL_SANDBOX: "auto"
+      SANDBOX_TEST_REQUIRE_EXECUTORS: "true"
+    timeout_in_minutes: 45
+    matrix:
+      setup:
+        julia:
+          - "1.10"
+          - "1"
