@@ -5,6 +5,11 @@
 // with its exit code, or killed by the same signal.  If the VM ends without a status,
 // it exits with 125.
 //
+// When its standard streams are all a terminal, and it is in the terminal's foreground,
+// the command gets a terminal in the VM, as with `docker run -t`, and ours is raw while
+// the command runs, so that what the user types, Ctrl-C and Ctrl-Z included, goes to the
+// command as it is.  One helper at a time has a terminal: another one gets pipes.
+//
 //   sandbox_vm --guest DIR [--verbose] [--persist DIR] [--share TAG=PATH]...
 //              [--rw-share TAG=PATH]... [--env NAME=VALUE]... -- LAUNCHER_ARGS...
 //
@@ -29,9 +34,12 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/ioctl.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,9 +80,136 @@ static bool forwarded_signals[NSIG];
 // The output streams' threads write a byte here when they are done.
 static int done_pipe[2] = {-1, -1};
 
-// The request, as the guest reads it.
+// The request, as the guest reads it, and where in it the terminal's size goes.
 static char *request;
-static size_t request_len, request_cap;
+static size_t request_len, request_cap, request_size_at;
+
+// Whether the command runs on a terminal, our terminal's own settings, and whether it is
+// raw now.  A process of our own, the watcher, restores the terminal should we die while
+// it is raw: libkrun ends the process with `_exit` when the VM resets, and nothing runs
+// when we are killed.  We tell it each change on `watch_fd`.
+static bool tty = false;
+static struct termios saved_termios;
+static volatile bool raw = false;
+static pid_t watcher = -1;
+static int watch_fd = -1;
+struct watch_record { bool raw; struct termios saved; };
+
+static void tell_watcher(bool now_raw) {
+  struct watch_record r = {now_raw, saved_termios};
+  if (watch_fd >= 0)
+    (void)!write(watch_fd, &r, sizeof(r));  // atomic, being less than PIPE_BUF
+}
+
+static void make_raw(void) {
+  // Only in the foreground: a shell that put us in the background has the terminal, and
+  // may have changed its settings meanwhile.
+  if (!tty || raw || tcgetpgrp(0) != getpgrp() || tcgetattr(0, &saved_termios))
+    return;
+  struct termios t = saved_termios;
+  cfmakeraw(&t);
+  tell_watcher(true);
+  if (tcsetattr(0, TCSANOW, &t) == 0)
+    raw = true;
+  else
+    tell_watcher(false);
+}
+
+static void restore_terminal(void) {
+  if (raw) {
+    tcsetattr(0, TCSANOW, &saved_termios);
+    raw = false;
+    tell_watcher(false);
+  }
+}
+
+// Restores the terminal for good, and waits for the watcher to end.
+static void release_terminal(void) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+  restore_terminal();
+  if (watch_fd >= 0) {
+    close(watch_fd);
+    watch_fd = -1;
+    waitpid(watcher, NULL, 0);
+  }
+  pthread_mutex_unlock(&lock);
+}
+
+// Opens our controlling terminal by its own name, which the descriptors we inherited
+// may not have, such as /dev/tty.
+static int open_controlling_terminal(void) {
+  struct kinfo_proc kp;
+  size_t len = sizeof(kp);
+  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+  if (sysctl(mib, 4, &kp, &len, NULL, 0) || kp.kp_eproc.e_tdev == NODEV)
+    return -1;
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "/dev/%s", devname(kp.kp_eproc.e_tdev, S_IFCHR));
+  return open(path, O_RDONLY | O_NOCTTY | O_CLOEXEC);
+}
+
+// Whether the command may get a terminal: our standard streams are all our controlling
+// terminal, we are in its foreground, and no other helper has it.  One that has it has
+// its input as well, so we give the command none.
+static bool stdin_taken = false;
+static bool take_terminal(void) {
+  if (!isatty(0) || tcgetpgrp(0) < 0)
+    return false;
+  int lock = open_controlling_terminal();
+  if (lock < 0)
+    return false;
+  if (flock(lock, LOCK_EX | LOCK_NB)) {
+    close(lock);
+    stdin_taken = true;
+    return false;
+  }
+  int watch[2] = {-1, -1};
+  // (tcgetpgrp fails on a terminal that isn't our controlling one)
+  if (tcgetpgrp(0) != getpgrp() || tcgetpgrp(1) != getpgrp() || tcgetpgrp(2) != getpgrp() ||
+      tcgetattr(0, &saved_termios) ||
+      pipe(watch) || (watcher = fork()) < 0) {
+    close(lock);
+    if (watch[0] >= 0) { close(watch[0]); close(watch[1]); }
+    return false;
+  }
+  if (watcher == 0) {
+    // Out of the job, which a shell may kill whole, and so without a controlling terminal:
+    // it restores the terminal through the lock's descriptor, and keeps the lock until it
+    // is done.
+    setsid();
+    close(0);
+    close(1);
+    close(2);
+    close(watch[1]);
+    const int ignored[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGPIPE};
+    for (size_t k = 0; k < sizeof(ignored) / sizeof(*ignored); k++)
+      signal(ignored[k], SIG_IGN);
+    struct watch_record r = {false}, next;
+    ssize_t n;
+    while ((n = read(watch[0], &next, sizeof(next))) != 0) {
+      if (n == sizeof(next))
+        r = next;
+      else if (n < 0 && errno != EINTR)
+        break;
+    }
+    // Unless someone has changed the terminal since
+    struct termios now, raw_mode = r.saved;
+    cfmakeraw(&raw_mode);
+    if (r.raw && tcgetattr(lock, &now) == 0 && now.c_iflag == raw_mode.c_iflag &&
+        now.c_oflag == raw_mode.c_oflag && now.c_cflag == raw_mode.c_cflag &&
+        (now.c_lflag & ~PENDIN) == raw_mode.c_lflag &&
+        memcmp(now.c_cc, raw_mode.c_cc, sizeof(now.c_cc)) == 0 &&
+        now.c_ispeed == raw_mode.c_ispeed && now.c_ospeed == raw_mode.c_ospeed)
+      tcsetattr(lock, TCSANOW, &r.saved);
+    _exit(0);
+  }
+  // `lock` stays open, and the terminal ours, as long as we live
+  close(watch[0]);
+  watch_fd = watch[1];
+  fcntl(watch_fd, F_SETFD, FD_CLOEXEC);
+  return true;
+}
 
 static void cleanup(void) {
   if (socket_path[0]) { unlink(socket_path); socket_path[0] = 0; }
@@ -82,6 +217,7 @@ static void cleanup(void) {
 }
 
 static void die(const char *fmt, ...) {
+  release_terminal();
   va_list ap;
   va_start(ap, fmt);
   fprintf(stderr, "sandbox: ");
@@ -96,6 +232,7 @@ static void die(const char *fmt, ...) {
 // Ends this process as the command ended: by its signal, with the default action.
 static void die_by(int sig) {
   cleanup();
+  release_terminal();
   have_status = true;
   signal(sig, SIG_DFL);
   sigset_t set;
@@ -116,6 +253,7 @@ static void on_signal(int sig) {
 // libkrun exits the process when the VM ends, which is never how the command ended.
 static void on_exit_guard(void) {
   if (!have_status) {
+    release_terminal();
     fprintf(stderr, "sandbox: the VM ended without a status\n");
     cleanup();
     _exit(125);
@@ -197,6 +335,12 @@ static void *relay(void *arg) {
       ssize_t n = read(s->fd, buf, sizeof(buf));
       if (n < 0 && errno == EINTR)
         continue;
+      // Our input may be non-blocking too (see `write_all`)
+      if (n < 0 && errno == EAGAIN) {
+        struct pollfd p = {s->fd, POLLIN, 0};
+        poll(&p, 1, -1);
+        continue;
+      }
       uint32_t len = n > 0 ? n : 0;
       if (write_all(s->conn, &len, 4) || write_all(s->conn, buf, len) || len == 0)
         return NULL;
@@ -232,6 +376,34 @@ static void *relay(void *arg) {
 done:
   (void)!write(done_pipe[1], "", 1);
   return NULL;
+}
+
+static void get_size(uint16_t size[2]) {
+  struct winsize ws = {0};
+  ioctl(1, TIOCGWINSZ, &ws);
+  size[0] = ws.ws_row;
+  size[1] = ws.ws_col;
+}
+
+// Handles a signal about our terminal, and returns whether it was one.  Stopping us stops
+// the VM, and the terminal is the shell's until we continue.
+static bool terminal_signal(int sig) {
+  if (!tty)
+    return false;
+  if (sig == SIGWINCH || sig == SIGCONT) {
+    if (sig == SIGCONT)
+      make_raw();
+    uint16_t size[2];
+    get_size(size);
+    send_message(VM_MSG_WINSIZE, (const char *)size, 4);
+    return true;
+  }
+  if (sig == SIGTSTP) {
+    restore_terminal();
+    kill(getpid(), SIGSTOP);
+    return true;
+  }
+  return false;
 }
 
 // How long the VM may take to boot and connect.
@@ -279,9 +451,22 @@ static void *control(void *arg) {
   cleanup();
 
   ctl = conns[0];
+  if (tty) {
+    // Raw mode turns off the terminal's own signals; others still come.  We restore the
+    // terminal when we stop, and even from the background.
+    signal(SIGWINCH, on_signal);
+    signal(SIGTSTP, on_signal);
+    signal(SIGCONT, on_signal);
+    signal(SIGTTOU, SIG_IGN);
+    uint16_t size[2];
+    get_size(size);
+    memcpy(request + request_size_at, size, 4);
+    make_raw();
+  }
   if (send_message(VM_MSG_REQUEST, request, request_len))
     die("lost the VM");
-  struct stream streams[3] = {{.fd = 0, .conn = conns[1], .kind = VM_STREAM_STDIN},
+  // Without input, reading fails at once, which ends the stdin stream
+  struct stream streams[3] = {{.fd = stdin_taken ? -1 : 0, .conn = conns[1], .kind = VM_STREAM_STDIN},
                               {.fd = 1, .conn = conns[2], .kind = VM_STREAM_STDOUT},
                               {.fd = 2, .conn = conns[3], .kind = VM_STREAM_STDERR}};
   for (int i = 0; i < 3; i++)
@@ -294,7 +479,7 @@ static void *control(void *arg) {
       continue;
     if (p[0].revents) {
       unsigned char sig;
-      if (read(signal_pipe[0], &sig, 1) == 1 && signal_name(sig)) {
+      if (read(signal_pipe[0], &sig, 1) == 1 && !terminal_signal(sig) && signal_name(sig)) {
         send_message(VM_MSG_SIGNAL, signal_name(sig), strlen(signal_name(sig)));
         forwarded_signals[sig] = true;
       }
@@ -335,7 +520,8 @@ static void *control(void *arg) {
         struct pollfd w[2] = {{signal_pipe[0], POLLIN, 0}, {done_pipe[0], POLLIN, 0}};
         if (poll(w, 2, -1) < 0)
           continue;
-        if (w[0].revents)
+        unsigned char s;
+        if (w[0].revents && read(signal_pipe[0], &s, 1) == 1 && !terminal_signal(s))
           break;
         char b;
         if (w[1].revents && read(done_pipe[0], &b, 1) == 1)
@@ -346,6 +532,7 @@ static void *control(void *arg) {
       have_status = true;
       if (sig)
         die_by(sig);
+      release_terminal();
       if (message)
         fprintf(stderr, "sandbox: %s\n", message);
       cleanup();
@@ -426,6 +613,8 @@ static void *map_file(const char *dir, const char *name, size_t *len) {
 #define CHECK(call) do { int r_ = (call); if (r_ < 0) die("%s: %s", #call, strerror(-r_)); } while (0)
 
 int main(int argc, char **argv) {
+  // First, before there is anything for the terminal's watcher to inherit
+  tty = take_terminal();
   // Signals wait in a pipe until the guest can take them, or end the run before that.
   if (pipe(signal_pipe) || pipe(done_pipe))
     die("pipe: %s", strerror(errno));
@@ -482,6 +671,9 @@ int main(int argc, char **argv) {
   put_u32(getuid());
   put_u32(getgid());
   put_u8(persist_kind);
+  put_u8(tty);
+  request_size_at = request_len;
+  put_u32(0);  // rows and columns, once the VM is up
   int ctx = krun_create_ctx();
   CHECK(ctx);
   uint32_t nshared = 0;

@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -206,6 +207,14 @@ static uint32_t get_u32(struct reader *r) {
   return v;
 }
 
+static uint16_t get_u16(struct reader *r) {
+  uint16_t v = 0;
+  if (r->end - r->p < 2) { r->bad = true; return 0; }
+  memcpy(&v, r->p, 2);
+  r->p += 2;
+  return v;
+}
+
 static uint8_t get_u8(struct reader *r) {
   if (r->end - r->p < 1) { r->bad = true; return 0; }
   return (uint8_t)*r->p++;
@@ -302,6 +311,9 @@ static void format_persist(void) {
     fail("can't format the persist image");
 }
 
+// The terminal's size, as the host last said, if the launcher gets a terminal
+static uint16_t tty_size[2];
+
 static void mount_persist(uint8_t persist, uid_t uid, gid_t gid) {
   if (persist == VM_PERSIST_NEW)
     format_persist();
@@ -320,6 +332,8 @@ static void mount_persist(uint8_t persist, uid_t uid, gid_t gid) {
       uint8_t type = read_message(&data, &len);
       if (type == VM_MSG_PUBLISHED)
         break;
+      if (type == VM_MSG_WINSIZE && len == 4)
+        memcpy(tty_size, data, 4);
       if (type == VM_MSG_SIGNAL) {
         // The command hasn't started: end as it would have, killed by the signal.
         umount(VM_PERSIST_MOUNT);
@@ -436,12 +450,35 @@ static void finish(int status) {
   send_message(VM_MSG_STATUS, msg, strlen(msg));
 }
 
+// Opens a pseudo-terminal of the given size for the launcher, on a devpts of the VM's
+// own: the sandbox mounts another instance, in which this one doesn't appear, so in
+// there it is a terminal without a name, as the host's terminal is on Linux.
+static void open_tty(int *master, int *slave, uid_t uid, gid_t gid) {
+  mount_or_fail("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,ptmxmode=0666");
+  struct winsize ws = {.ws_row = tty_size[0], .ws_col = tty_size[1]};
+  if (openpty(master, slave, NULL, NULL, &ws))
+    fail("can't open a pseudo-terminal: %s", strerror(errno));
+  fcntl(*master, F_SETFD, FD_CLOEXEC);
+  fcntl(*slave, F_SETFD, FD_CLOEXEC);
+  if (fchown(*slave, uid, gid))
+    fail("can't give the terminal to %u:%u: %s", uid, gid, strerror(errno));
+}
+
 // Runs the launcher, and relays until it has ended and its output has been sent.  The
 // status goes first, so that the host can end a cancelled run without its output.
-static void run(char **argv, char **env, uid_t uid, gid_t gid) {
-  int in[2], out[2], err[2];
-  if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC))
+static void run(char **argv, char **env, uid_t uid, gid_t gid, bool tty) {
+  // With a terminal, its slave is all three of the launcher's streams, and the master
+  // takes the input and gives the output; `in[1]` is a copy of it, which the relay of
+  // stdin may close.  The stderr stream has nothing to carry.
+  int in[2], out[2], err[2] = {-1, -1};
+  if (tty) {
+    open_tty(&out[0], &in[0], uid, gid);
+    out[1] = err[1] = in[0];
+    if ((in[1] = fcntl(out[0], F_DUPFD_CLOEXEC, 0)) < 0)
+      fail("can't duplicate the terminal: %s", strerror(errno));
+  } else if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) {
     fail("can't create pipes: %s", strerror(errno));
+  }
 
   sigset_t chld;
   sigemptyset(&chld);
@@ -454,7 +491,7 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
   // The pipes are the command's standard streams, which it may open again through
   // /proc/self/fd, as the user it runs as.
   int ends[] = {in[0], out[0], err[0]};
-  for (int i = 0; i < 3; i++)
+  for (int i = 0; i < 3 && !tty; i++)
     if (fchown(ends[i], uid, gid))
       fail("can't give the pipes to %u:%u: %s", uid, gid, strerror(errno));
 
@@ -462,6 +499,10 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
   if (pid == 0) {
     sigprocmask(SIG_UNBLOCK, &chld, NULL);
     signal(SIGPIPE, SIG_DFL);
+    // The launcher leads a session of its own, with the terminal as its controlling one
+    // and its process group in the foreground, as a login shell would.
+    if (tty && (setsid() < 0 || ioctl(in[0], TIOCSCTTY, 0)))
+      _exit(125);
     if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
       _exit(125);
     if (setgroups(0, NULL) || setgid(gid) || setuid(uid)) {
@@ -474,7 +515,8 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
   }
   if (pid < 0)
     fail("can't fork: %s", strerror(errno));
-  close(in[0]); close(out[1]); close(err[1]);
+  close(in[0]);
+  if (!tty) { close(out[1]); close(err[1]); }
 
   struct relay relays[3] = {
     {.from = stream_in, .to = in[1], .chunked_from = true},
@@ -482,8 +524,15 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
     {.from = err[0], .to = stream_err, .chunked_to = true, .credit = VM_WINDOW},
   };
   for (int i = 0; i < 3; i++) {
-    set_nonblocking(relays[i].chunked_from ? relays[i].to : relays[i].from);
-    set_nonblocking(relays[i].chunked_from ? relays[i].from : relays[i].to);
+    if (relays[i].from >= 0)
+      set_nonblocking(relays[i].from);
+    set_nonblocking(relays[i].to);
+  }
+  if (tty) {
+    // The stderr stream ends right away.  Once the launcher and what it started have
+    // all closed the terminal, reading the master fails, which ends the stdout stream.
+    relays[2].eof = relays[2].end_chunk = true;
+    relay_write(&relays[2]);
   }
   // Reading stdin in chunks needs whole lengths, which `read_all` gets by blocking.
   fcntl(stream_in, F_SETFL, fcntl(stream_in, F_GETFL) & ~O_NONBLOCK);
@@ -521,6 +570,13 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
         int sig = signal_number(data);
         if (sig && !exited)
           kill(pid, sig);
+      } else if (type == VM_MSG_WINSIZE && len == 4) {
+        // Resizing the terminal signals its foreground process group.
+        uint16_t size[2];
+        memcpy(size, data, 4);
+        struct winsize ws = {.ws_row = size[0], .ws_col = size[1]};
+        if (tty && relays[1].from >= 0)
+          ioctl(relays[1].from, TIOCSWINSZ, &ws);
       } else if ((type == VM_MSG_CREDIT && len == 5) || (type == VM_MSG_CLOSED && len == 1)) {
         struct relay *r = data[0] == VM_STREAM_STDOUT ? &relays[1] :
                           data[0] == VM_STREAM_STDERR ? &relays[2] : NULL;
@@ -530,8 +586,13 @@ static void run(char **argv, char **env, uid_t uid, gid_t gid) {
           r->credit += n;
         } else if (r && r->from >= 0) {
           // Closing our end tells the command, and the stream ends with what it has.
+          // A terminal hangs up once its master's copy for stdin is closed too.
           close(r->from);
           r->from = -1;
+          if (tty && r == &relays[1] && relays[0].to >= 0) {
+            close(relays[0].to);
+            relays[0].to = -1;
+          }
           r->end_chunk = !r->eof;
           r->eof = true;
         }
@@ -585,14 +646,17 @@ int main(void) {
   uid_t uid = get_u32(&r);
   gid_t gid = get_u32(&r);
   uint8_t persist = get_u8(&r);
+  uint8_t tty = get_u8(&r);
+  tty_size[0] = get_u16(&r);
+  tty_size[1] = get_u16(&r);
   mount_shares(&r);
   char **argv = get_strings(&r, 1);
   char **env = get_strings(&r, 0);
-  if (r.bad || r.p != r.end || persist > VM_PERSIST_NEW)
+  if (r.bad || r.p != r.end || persist > VM_PERSIST_NEW || tty > 1)
     fail("bad request from the host");
   argv[0] = LAUNCHER;
 
   if (persist != VM_PERSIST_NONE)
     mount_persist(persist, uid, gid);
-  run(argv, env, uid, gid);
+  run(argv, env, uid, gid, tty);
 }

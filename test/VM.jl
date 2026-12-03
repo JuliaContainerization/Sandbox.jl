@@ -206,6 +206,136 @@ end
               join(1:100000, '\n') * '\n'
     end
 
+    # On a terminal, the command gets one of its own in the VM.  `pty_driver.py` plays the
+    # terminal, which Julia can't make.
+    quietly(cmd) = success(pipeline(cmd; stdout=IOBuffer(), stderr=IOBuffer()))
+    python = Sys.which("python3")
+    if python === nothing || !(try quietly(`$(python) -c ''`) catch; false end)
+        @warn "Skipping the terminal tests, which need python3"
+    else @testset "terminal" begin
+        # Plays `script` against `cmd` in a sandbox on a new terminal
+        function on_terminal(script, cmd; env=Dict{String,String}(), kwargs...)
+            env = merge(Dict("PATH" => default_path, "PS1" => "PROMPT> ", "TERM" => "dumb"), env)
+            c = command(vm_config(; env, kwargs...), cmd)
+            return play(script, c.exec, c.env)
+        end
+        function play(script, argv, env)
+            mktemp() do path, io
+                foreach(v -> occursin('\n', v) || println(io, "env ", v), env)
+                print(io, script)
+                close(io)
+                out = read(`$(python) -I $(joinpath(@__DIR__, "pty_driver.py")) $(path) $(argv)`, String)
+                header, output = split(out, "\n---\n"; limit=2)
+                m = match(r"^status=(\S+) restored=(\S) stopped=(\S) error=(.*)$", header)
+                return (; status=m[1], restored=m[2] == "1", stopped=m[3], error=m[4], output)
+            end
+        end
+
+        # All three streams are the terminal, of the host's size and following it, and
+        # the command's status is the run's
+        r = on_terminal("""
+            size 30 90
+            expect ready
+            resize 50 100
+            expect resized
+            """, `/bin/bash -c 'for f in 0 1 2; do test -t $f && echo tty$f; done; stty size
+                                echo via-tty > /dev/tty; echo err >&2; echo ready
+                                while [ "$(stty size)" != "50 100" ]; do sleep 0.1; done
+                                echo resized; exit 3'`)
+        @test (r.status, r.restored, r.error) == ("3", true, "-")
+        @test occursin("tty0\r\ntty1\r\ntty2\r\n30 90\r\nvia-tty\r\nerr\r\nready\r\nresized\r\n", r.output)
+
+        # Job control: Ctrl-C and Ctrl-Z reach the foreground job, not the shell; stopping
+        # the helper gives the terminal back until it continues.  (The quotes keep the
+        # echo of what is typed from matching what the command prints.)
+        r = on_terminal(raw"""
+            expect PROMPT>
+            send set -o | grep monitor\r
+            expect monitor\s+on
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x03
+            expect PROMPT>
+            send echo status=$?\r
+            expect status=130
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x1a
+            expect Stopped
+            expect PROMPT>
+            send kill -9 %1\r
+            expect PROMPT>
+            stop
+            send echo ba""ck\r
+            expect back
+            expect PROMPT>
+            send exit 7\r
+            """, `/bin/bash --norc -i`)
+        @test (r.status, r.restored, r.stopped, r.error) == ("7", true, "1", "-")
+
+        # Output, more than the VM's window, is intact but for the terminal's line endings
+        r = on_terminal("", `/usr/bin/seq 1 100000`)
+        @test (r.status, r.restored) == ("0", true)
+        @test r.output == join(1:100000, "\r\n") * "\r\n"
+
+        # A signal for the helper ends the command, and the terminal is as it was, even
+        # when the helper, or its whole job, is killed
+        for (step, sig) in (("signal", Base.SIGTERM), ("signal", Base.SIGKILL), ("killpg", Base.SIGKILL))
+            r = on_terminal("expect ready\n$(step) $(Int(sig))\n", `/bin/sh -c 'echo ready; sleep 100'`)
+            @test (r.status, r.restored) == ("-$(Int(sig))", true)
+        end
+
+        # As `run` from a Julia on a terminal does it.  With stdout or stderr elsewhere,
+        # the standard streams are pipes, as without a terminal.  So they are for a second
+        # sandbox while another has the terminal, which has its input too.
+        code = """
+            using Sandbox
+            config = SandboxConfig(; rootfs=Sandbox.debian_rootfs(),
+                                   env=Dict("PATH" => "$(default_path)", "PS1" => "PROMPT> ", "TERM" => "dumb"))
+            check = Sandbox.command(config, `/bin/sh -c 'test -t 0 && echo tty || echo piped'`)
+            print(read(check, String))
+            run(pipeline(check; stderr=IOBuffer()))
+            mktempdir() do dir
+                shared = SandboxConfig(; rootfs=Sandbox.debian_rootfs(), mounts=["/w" => Bind(dir; writable=true)],
+                                       env=Dict("PATH" => "$(default_path)"))
+                script = "test -t 0 && echo first-tty; touch /w/started; sleep 100"
+                first = run(pipeline(Sandbox.command(shared, `/bin/sh -c \$(script)`); stdin, stdout, stderr); wait=false)
+                timedwait(() -> isfile(joinpath(dir, "started")), 60)
+                run(Sandbox.command(config, `/bin/sh -c 'test -t 0 || echo piped; cat; echo no-input'`))
+                kill(first)
+                wait(first)
+            end
+            p = run(ignorestatus(Sandbox.command(config, `/bin/bash --norc -i`)))
+            println("julia: ", p.exitcode)
+            # libkrun's console, on the terminal, leaves it and our stderr as they were
+            verbose = SandboxConfig(; rootfs=Sandbox.debian_rootfs(), verbose=true)
+            run(pipeline(Sandbox.command(verbose, `/bin/true`); stdout=IOBuffer()))
+            F_GETFL, O_NONBLOCK = 3, 0x4  # macOS's
+            println("non-blocking: ", ccall(:fcntl, Cint, (Cint, Cint), 2, F_GETFL) & O_NONBLOCK != 0)
+            """
+        julia = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no`
+        @test quietly(`$(julia) -e 'using Sandbox'`)  # precompiled, before the timeouts start
+        julia = `$(julia) -e $(code)`
+        r = play(raw"""
+            expect piped
+            expect piped
+            expect first-tty
+            expect piped
+            expect no-input
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x03
+            expect PROMPT>
+            send exit 5\r
+            expect julia: 5
+            expect non-blocking: false
+            """, julia.exec, ["$(k)=$(v)" for (k, v) in ENV])
+        @test (r.status, r.restored, r.error) == ("0", true, "-")
+    end end
+
     @testset "arguments and environment" begin
         args = ["", " ", "a b", "'\"\$x`", "line\nbreak", "tab\there", "ünïcødé", "x"^100_000, "--", "-e"]
         env = Dict("PATH" => default_path, "EQ" => "a=b=c", "NL" => "1\n2", "EMPTY" => "")
