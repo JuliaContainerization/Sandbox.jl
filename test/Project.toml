@@ -1,3 +1,13 @@
+[compat]
+Aqua = "0.8"
+LazyArtifacts = "1"
+Pkg = "1"
+Preferences = "1"
+SHA = "0.7, 1"
+Scratch = "1"
+Sockets = "1"
+Test = "1"
+
 [deps]
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 LazyArtifacts = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
@@ -10,12 +20,5 @@ Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 UserNSSandbox_jll = "b88861f7-1d72-59dd-91e7-a8cc876a4984"
 
-[compat]
-Aqua = "0.8"
-LazyArtifacts = "1"
-Pkg = "1"
-Preferences = "1"
-SHA = "0.7, 1"
-Scratch = "1"
-Sockets = "1"
-Test = "1"
+[extras]
+SandboxVM_jll = "1a8af304-e408-5ac1-87b5-d1f6ccd95885"

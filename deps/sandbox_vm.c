@@ -127,6 +127,13 @@ static int write_all(int fd, const void *buf, size_t len) {
     ssize_t n = write(fd, (const char *)buf + done, len - done);
     if (n < 0 && errno == EINTR)
       continue;
+    // libkrun makes the console's output non-blocking, and with --verbose that is our
+    // stderr, which shares the flag with the command's stderr
+    if (n < 0 && errno == EAGAIN) {
+      struct pollfd p = {fd, POLLOUT, 0};
+      poll(&p, 1, -1);
+      continue;
+    }
     if (n <= 0)
       return -1;
     done += n;
