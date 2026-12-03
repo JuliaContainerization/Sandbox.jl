@@ -1,12 +1,18 @@
 """
     Sandbox.scratch_persist_dir() -> String
 
-A new directory in Sandbox.jl's scratch space, to use as a `persist` directory.  It is the
-caller's: nothing removes it automatically (see [`Sandbox.remove_persist`](@ref)).  The scratch space is in the Julia depot,
-which can be on a filesystem that can't hold the changes of an overlay (see
-[`Sandbox.probe_persist`](@ref)).
+A new directory to use as a `persist` directory: in the directory that
+`ENV["SANDBOX_PERSISTENCE_DIR"]` names if it is set, as it is on CI agents that run their
+jobs in a sandbox, and in Sandbox.jl's scratch space otherwise.  It is the caller's: nothing
+removes it automatically (see [`Sandbox.remove_persist`](@ref)).  The scratch space is in
+the Julia depot, which can be on a filesystem that can't hold the changes of an overlay
+(see [`Sandbox.probe_persist`](@ref)).
 """
-scratch_persist_dir() = mktempdir(@get_scratch!("persist"); cleanup=false)
+function scratch_persist_dir()
+    parent = get(ENV, "SANDBOX_PERSISTENCE_DIR", nothing)
+    parent = parent === nothing ? @get_scratch!("persist") : mkpath(abspath(parent))
+    return mktempdir(parent; cleanup=false)
+end
 
 """
     Sandbox.probe_persist(dir; rootfs=Sandbox.debian_rootfs(), mode=:userns, verbose=false) -> Bool
