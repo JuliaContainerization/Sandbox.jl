@@ -28,8 +28,10 @@
 //     VM_MSG_FORMATTED the new persist image is formatted and mounted: the host may put it
 //                      in place, and answers with VM_MSG_PUBLISHED
 //     VM_MSG_STATUS    how the launcher ended: "E <code>", optionally followed by a space
-//                      and an error message, or "K <signal name>", sent once the persist
-//                      image is unmounted, and before the output streams end
+//                      and an error message, or "K <signal name>" for a signal of
+//                      VM_SIGNALS (another is "E <128 + its Linux number>", as a shell
+//                      reports it), sent once the persist image is unmounted, and before
+//                      the output streams end
 //
 // With a terminal, the launcher's standard streams are all a pseudo-terminal of the
 // guest's, of which the stdin stream carries the input and the stdout stream the output;

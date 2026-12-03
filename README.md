@@ -133,6 +133,8 @@ ends, so does the VM.  What differs from Linux:
 * A bind of a host device node or socket is an error.  The defaults, such as `/dev/null`,
   are the VM's.
 * The network is macOS's: connections from the sandbox are made by macOS, as the user.
+* A command killed by a signal that macOS doesn't have, such as `SIGPWR` or a real-time
+  signal, ends with exit code 128 plus the signal's Linux number, as a shell reports it.
 * `mode=:sudo` isn't supported, nor are `multiarch` platforms other than aarch64: there is
   no emulation, so an x86_64 rootfs doesn't run.
 

@@ -46,6 +46,9 @@ end
         p = vm_run(`/bin/sh -c 'exit 143'`)[1]
         @test (p.exitcode, p.termsignal) == (143, 0)
         @test vm_run(`/bin/sh -c 'kill -KILL $$'`)[1].termsignal == Base.SIGKILL
+        # A signal that macOS doesn't have (SIGPWR, 30 on Linux) ends the run as a shell says
+        p = vm_run(`/bin/sh -c 'kill -PWR $$'`)[1]
+        @test (p.exitcode, p.termsignal) == (128 + 30, 0)
     end
 
     @testset "killed while starting, after $(delay) s" for delay in (0.0, 0.05, 0.1, 0.2)

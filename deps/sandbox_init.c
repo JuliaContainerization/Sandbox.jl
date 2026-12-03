@@ -451,8 +451,8 @@ static void finish(int status) {
     snprintf(msg, sizeof(msg), "E 125 can't unmount the persist image: %s", strerror(errno));
   else if (WIFSIGNALED(status) && signal_name(WTERMSIG(status)))
     snprintf(msg, sizeof(msg), "K %s", signal_name(WTERMSIG(status)));
-  else
-    snprintf(msg, sizeof(msg), "E %d", WIFEXITED(status) ? WEXITSTATUS(status) : 125);
+  else  // a signal the host may not have is a shell's 128 + its number
+    snprintf(msg, sizeof(msg), "E %d", WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
   sync();
   send_message(VM_MSG_STATUS, msg, strlen(msg));
 }
