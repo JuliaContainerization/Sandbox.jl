@@ -15,11 +15,11 @@ sandbox_init.o: sandbox_init.c vm_protocol.h
 $(bindir)/sandbox_init: sandbox_init.o
 	$(CC) $(LDFLAGS) -o $@ $^
 
-# The macOS helper, against libkrun in $(libkrun); to create a VM, it needs the hypervisor
-# entitlement in sandbox_vm.entitlements.
-libkrun := /usr/local
-$(bindir)/sandbox_vm: sandbox_vm.c vm_protocol.h
-	$(CC) -std=c11 -O2 -g -o $@ $< -I$(libkrun)/include -L$(libkrun)/lib -lkrun
+# The macOS helper, with Virtualization.framework; to create a VM, it needs the entitlement
+# in sandbox_vz.entitlements, which an ad-hoc signature can give it.
+$(bindir)/sandbox_vz: sandbox_vz.m vm_protocol.h sandbox_vz.entitlements
+	$(CC) -fobjc-arc -O2 -g -Wall -o $@ $< -framework Foundation -framework Virtualization
+	codesign --sign - --force --entitlements sandbox_vz.entitlements $@
 
 clean:
-	rm -f *.o $(bindir)/userns_sandbox $(bindir)/sandbox_init $(bindir)/sandbox_vm
+	rm -f *.o $(bindir)/userns_sandbox $(bindir)/sandbox_init $(bindir)/sandbox_vz

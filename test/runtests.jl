@@ -19,7 +19,8 @@ should_build_local_sandbox = if launcher_source == "auto"
 else
     parse(Bool, launcher_source)
 end
-if should_build_local_sandbox
+# On macOS, there is no JLL for the VM's helper and what it boots: they are always built.
+if should_build_local_sandbox || Sys.isapple()
     @info("Building local sandbox")
     run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $(REPO_ROOT)/deps/build_local_sandbox.jl`)
 else
@@ -45,11 +46,7 @@ if Sys.islinux()
         @test any(startswith(UserNSSandbox_jll.sandbox_path, joinpath(d, "artifacts")) for d in DEPOT_PATH)
     end
 else
-    SandboxVM_jll = Sandbox.SandboxVM_jll
-    @info("Testing with the VM helper", SandboxVM_jll.sandbox_vm_path, SandboxVM_jll.guest)
-    if should_build_local_sandbox
-        @test startswith(SandboxVM_jll.sandbox_vm_path, Scratch.scratch_dir())
-    end
+    @info("Testing with the VM helper and guest in", Sandbox.vz_dir())
 end
 
 # The modes the host supports: unprivileged unless we are root (which hides what an

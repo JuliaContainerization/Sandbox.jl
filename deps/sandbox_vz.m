@@ -1,21 +1,24 @@
-// The macOS helper of Sandbox.jl: runs the Linux launcher in a libkrun VM, one VM per
-// command.  It boots the VM with `sandbox_init` as its init, shares the host directories
-// the launcher needs, attaches the persist image, sends the request (see `vm_protocol.h`),
-// relays the standard streams and the signals it gets, and ends as the command ended:
-// with its exit code, or killed by the same signal.  If the VM ends without a status,
-// it exits with 125.
+// The macOS helper of Sandbox.jl: runs the Linux launcher in a VM of Virtualization.framework,
+// one VM per command.  It boots the VM from a kernel and an initramfs that holds
+// `sandbox_init`, the launcher and mke2fs, shares the host directories the launcher needs,
+// attaches the persist image, sends the request (see `vm_protocol.h`), relays the standard
+// streams and the signals it gets, and ends as the command ended: with its exit code, or
+// killed by the same signal.  If the VM ends without a status, it exits with 125.
 //
-//   sandbox_vm --guest DIR [--verbose] [--persist DIR] [--share TAG=PATH]...
+//   sandbox_vz --guest DIR [--verbose] [--network] [--persist DIR] [--share TAG=PATH]...
 //              [--rw-share TAG=PATH]... [--env NAME=VALUE]... -- LAUNCHER_ARGS...
 //
-// DIR holds the guest's static `sandbox_init`, `sandbox` (the launcher) and `mke2fs`.  The
-// guest mounts a share at /mnt/TAG; a PATH that is a file is shared through its directory
-// and appears as that file, and a PATH that doesn't exist is left out.
-#include <dirent.h>
+// DIR holds the guest's kernel `Image` and its `initramfs`.  The guest mounts a share at
+// /mnt/TAG; a PATH that is a file is shared through its directory and appears as that
+// file, and a PATH that doesn't exist is left out.  With `--network`, the VM gets a NAT
+// interface (macOS's `VZNATNetworkDeviceAttachment`); without, only loopback.
+//
+// Creating a VM takes the `com.apple.security.virtualization` entitlement.
+#import <Foundation/Foundation.h>
+#import <Virtualization/Virtualization.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
-#include <libkrun.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -31,7 +34,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -62,11 +64,11 @@ static const char *signal_name(int sig) {
 }
 
 static bool verbose = false;
-static int signal_pipe[2] = {-1, -1}, listener = -1;
-static char socket_dir[PATH_MAX], socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static int signal_pipe[2] = {-1, -1};
+// The framework's queue passes the guest's connections through here, as file descriptors.
+static int conn_pipe[2] = {-1, -1};
 static char persist_new[PATH_MAX], persist_image[PATH_MAX];
 static int persist_dir_fd = -1;
-static volatile bool have_status = false;
 // The signals we passed on: a command they killed was cancelled.
 static bool forwarded_signals[NSIG];
 // The output streams' threads write a byte here when they are done.
@@ -76,11 +78,6 @@ static int done_pipe[2] = {-1, -1};
 static char *request;
 static size_t request_len, request_cap;
 
-static void cleanup(void) {
-  if (socket_path[0]) { unlink(socket_path); socket_path[0] = 0; }
-  if (socket_dir[0]) { rmdir(socket_dir); socket_dir[0] = 0; }
-}
-
 static void die(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -88,15 +85,11 @@ static void die(const char *fmt, ...) {
   vfprintf(stderr, fmt, ap);
   fprintf(stderr, "\n");
   va_end(ap);
-  cleanup();
-  have_status = true;
   _exit(125);
 }
 
 // Ends this process as the command ended: by its signal, with the default action.
 static void die_by(int sig) {
-  cleanup();
-  have_status = true;
   signal(sig, SIG_DFL);
   sigset_t set;
   sigemptyset(&set);
@@ -111,15 +104,6 @@ static void on_signal(int sig) {
   unsigned char b = sig;
   (void)!write(signal_pipe[1], &b, 1);  // non-blocking: a full pipe has signals enough
   errno = saved;
-}
-
-// libkrun exits the process when the VM ends, which is never how the command ended.
-static void on_exit_guard(void) {
-  if (!have_status) {
-    fprintf(stderr, "sandbox: the VM ended without a status\n");
-    cleanup();
-    _exit(125);
-  }
 }
 
 static int write_all(int fd, const void *buf, size_t len) {
@@ -196,8 +180,8 @@ static void *relay(void *arg) {
         return NULL;
     }
   }
-  // Output: whatever happens to our reader, read everything the guest sends, since
-  // libkrun stops the VM while this socket is full.
+  // Output: whatever happens to our reader, read everything the guest sends, which the
+  // guest only sends as far as we gave it credit for.
   bool writing = true;
   for (;;) {
     uint32_t len;
@@ -228,12 +212,30 @@ done:
   return NULL;
 }
 
+// The guest's console, copied to our stderr with blocking writes: given stderr itself, the
+// framework makes it non-blocking, and the relay of the command's stderr then fails.
+static void *copy_console(void *arg) {
+  int fd = (int)(intptr_t)arg;
+  char buf[4096];
+  bool writing = true;
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return NULL;
+    // without a reader, the console is still drained
+    if (writing && write_all(2, buf, n))
+      writing = false;
+  }
+}
+
 // How long the VM may take to boot and connect.
 #define BOOT_TIMEOUT 60
 
 static int accept_stream(char *kind, time_t deadline) {
   for (;;) {
-    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {listener, POLLIN, 0}};
+    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {conn_pipe[0], POLLIN, 0}};
     time_t left = deadline - time(NULL);
     if (left <= 0)
       die("the VM didn't start within %d seconds", BOOT_TIMEOUT);
@@ -246,9 +248,9 @@ static int accept_stream(char *kind, time_t deadline) {
         die_by(sig);
     }
     if (p[1].revents) {
-      int conn = accept(listener, NULL, NULL);
-      if (conn < 0)
-        continue;
+      int conn;
+      if (read_all(conn_pipe[0], &conn, sizeof(conn)))
+        die("lost the VM");
       if (read_all(conn, kind, 1)) { close(conn); continue; }
       return conn;
     }
@@ -268,10 +270,6 @@ static void *control(void *arg) {
     if (conn >= 0)
       die("unexpected connection from the VM");
   }
-  // Nothing connects again: leave nothing behind, even if this process is killed.
-  close(listener);
-  cleanup();
-
   ctl = conns[0];
   if (send_message(VM_MSG_REQUEST, request, request_len))
     die("lost the VM");
@@ -337,12 +335,10 @@ static void *control(void *arg) {
       }
       if (ended == 2 && !(streams[1].complete && streams[2].complete))
         die("lost some of the command's output");
-      have_status = true;
       if (sig)
         die_by(sig);
       if (message)
         fprintf(stderr, "sandbox: %s\n", message);
-      cleanup();
       _exit(code);
     } else {
       die("bad message from the VM");
@@ -375,57 +371,102 @@ static uint8_t open_persist(const char *dir) {
   return VM_PERSIST_NEW;
 }
 
-// Removes the socket directories of helpers that are gone: unlocked, and older than any
-// helper takes to lock its own.
-static void remove_stale_dirs(const char *tmp) {
-  DIR *d = opendir(tmp);
-  if (!d)
-    return;
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (strncmp(e->d_name, "sandbox_vm.", 11) != 0)
-      continue;
-    char dir[PATH_MAX], sock[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s/%s", tmp, e->d_name);
-    struct stat st;
-    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+// Ends the run with the VM: it never stops on its own once it has sent a status.
+@interface Delegate : NSObject <VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate>
+@end
+@implementation Delegate {
+  NSMutableArray *connections;
+}
+- (void)guestDidStopVirtualMachine:(VZVirtualMachine *)vm {
+  die("the VM ended without a status");
+}
+- (void)virtualMachine:(VZVirtualMachine *)vm didStopWithError:(NSError *)error {
+  die("the VM failed: %s", error.localizedDescription.UTF8String);
+}
+- (BOOL)listener:(VZVirtioSocketListener *)listener
+    shouldAcceptNewConnection:(VZVirtioSocketConnection *)connection
+             fromSocketDevice:(VZVirtioSocketDevice *)device {
+  // The guest opens the four streams once.  A connection closes when its object goes, so
+  // they stay with us, and the control thread gets descriptors of its own.
+  if (!connections)
+    connections = [NSMutableArray array];
+  if (connections.count == 4)
+    return NO;
+  int fd = dup(connection.fileDescriptor);
+  int flags = fd < 0 ? -1 : fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK))
+    die("can't take a connection: %s", strerror(errno));
+  [connections addObject:connection];
+  if (write_all(conn_pipe[1], &fd, sizeof(fd)))
+    die("can't pass on a connection: %s", strerror(errno));
+  return YES;
+}
+@end
+
+// The framework locks a disk image while its VM runs, and a VM ends after the helper that
+// started it: wait until the VM of an earlier run with this persist image is gone.
+static void wait_for_image(void) {
+  int fd = open(persist_image, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    die("can't open %s: %s", persist_image, strerror(errno));
+  for (int tries = 0; flock(fd, LOCK_EX | LOCK_NB); tries++) {
+    if (errno != EWOULDBLOCK)
+      die("can't lock %s: %s", persist_image, strerror(errno));
+    if (tries == 1000)
+      die("the persist image %s is still in use by a VM", persist_image);
+    // The command hasn't started: a signal ends the run here.
+    struct pollfd p = {signal_pipe[0], POLLIN, 0};
+    unsigned char sig;
+    if (poll(&p, 1, 10) > 0 && read(signal_pipe[0], &sig, 1) == 1)
+      die_by(sig);
+  }
+  close(fd);
+}
+
+// The NAT's DHCP server (bootpd) leases an address to each MAC address for an hour, from a
+// pool of about 250: a new MAC address for each VM would use them all up.  So the VMs of
+// a user take their MAC addresses from a pool of their own, one per VM that is running,
+// held with a lock in the user's temporary directory for as long as this process lives.
+static VZMACAddress *mac_address(void) {
+  char tmp[PATH_MAX];
+  if (!confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof(tmp)))
+    die("no temporary directory: %s", strerror(errno));
+  uid_t uid = getuid();
+  for (int n = 0; n < 256; n++) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/sandbox_vz.mac%d", tmp, n);
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
-      continue;
-    if (fstat(fd, &st) == 0 && st.st_uid == getuid() && time(NULL) - st.st_mtime > 60 &&
-        flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      snprintf(sock, sizeof(sock), "%s/vm", dir);
-      unlink(sock);
-      rmdir(dir);
+      die("can't open %s: %s", path, strerror(errno));
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      // locally administered, unicast
+      NSString *mac = [NSString stringWithFormat:@"02:53:%02x:%02x:%02x:%02x",
+                       (uid >> 16) & 0xff, (uid >> 8) & 0xff, uid & 0xff, n];
+      return [[VZMACAddress alloc] initWithString:mac];
     }
     close(fd);
   }
-  closedir(d);
+  die("too many VMs with a network");
+  return nil;
 }
 
-static void *map_file(const char *dir, const char *name, size_t *len) {
+static NSURL *guest_file(const char *dir, const char *name) {
   char path[PATH_MAX];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st))
-    die("can't open %s: %s", path, strerror(errno));
-  void *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (data == MAP_FAILED)
+  if (access(path, R_OK))
     die("can't read %s: %s", path, strerror(errno));
-  close(fd);
-  *len = st.st_size;
-  return data;
+  return [NSURL fileURLWithPath:@(path)];
 }
 
-#define CHECK(call) do { int r_ = (call); if (r_ < 0) die("%s: %s", #call, strerror(-r_)); } while (0)
-
 int main(int argc, char **argv) {
+  @autoreleasepool {
   // Signals wait in a pipe until the guest can take them, or end the run before that.
-  if (pipe(signal_pipe) || pipe(done_pipe))
+  if (pipe(signal_pipe) || pipe(done_pipe) || pipe(conn_pipe))
     die("pipe: %s", strerror(errno));
   for (int k = 0; k < 2; k++) {
     fcntl(signal_pipe[k], F_SETFD, FD_CLOEXEC);
     fcntl(done_pipe[k], F_SETFD, FD_CLOEXEC);
+    fcntl(conn_pipe[k], F_SETFD, FD_CLOEXEC);
   }
   fcntl(signal_pipe[1], F_SETFL, O_NONBLOCK);
   signal(SIGPIPE, SIG_IGN);
@@ -434,11 +475,16 @@ int main(int argc, char **argv) {
 
   const char *guest = NULL, *persist = NULL, *env[4096];
   struct { const char *tag, *path; bool rw; } shares[256];
+  bool network = false;
   int nenv = 0, nshares = 0, i = 1;
   for (; i < argc && strcmp(argv[i], "--") != 0; i++) {
     const char *opt = argv[i];
     if (strcmp(opt, "--verbose") == 0) {
       verbose = true;
+      continue;
+    }
+    if (strcmp(opt, "--network") == 0) {
+      network = true;
       continue;
     }
     if (i + 1 >= argc)
@@ -467,7 +513,9 @@ int main(int argc, char **argv) {
     }
   }
   if (!guest || i >= argc)
-    die("usage: sandbox_vm --guest DIR [options] -- LAUNCHER_ARGS...");
+    die("usage: sandbox_vz --guest DIR [options] -- LAUNCHER_ARGS...");
+
+  VZVirtualMachineConfiguration *config = [[VZVirtualMachineConfiguration alloc] init];
 
   // The request: who runs the launcher, the shares as they are now, and the launcher's
   // arguments and environment.
@@ -476,8 +524,7 @@ int main(int argc, char **argv) {
   put_u32(getuid());
   put_u32(getgid());
   put_u8(persist_kind);
-  int ctx = krun_create_ctx();
-  CHECK(ctx);
+  NSMutableArray *filesystems = [NSMutableArray array];
   uint32_t nshared = 0;
   size_t count_at = request_len;
   put_u32(0);
@@ -502,8 +549,17 @@ int main(int argc, char **argv) {
     } else {
       die("can't share %s with the VM: only directories and regular files can be shared", shares[k].path);
     }
-    CHECK(krun_add_virtiofs4(ctx, shares[k].tag, dir, 0, kind == VM_SHARE_DIR || kind == VM_SHARE_FILE,
-                             KRUN_SEMANTICS_LINUX_SIMPLIFIED));
+    // One device per share, as each is read-only or not as a whole.
+    NSError *error = nil;
+    NSString *tag = @(shares[k].tag);
+    if (![VZVirtioFileSystemDeviceConfiguration validateTag:tag error:&error])
+      die("bad share \"%s\": %s", shares[k].tag, error.localizedDescription.UTF8String);
+    VZSharedDirectory *shared = [[VZSharedDirectory alloc]
+        initWithURL:[NSURL fileURLWithPath:@(dir) isDirectory:YES]
+           readOnly:kind == VM_SHARE_DIR || kind == VM_SHARE_FILE];
+    VZVirtioFileSystemDeviceConfiguration *fs = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:tag];
+    fs.share = [[VZSingleDirectoryShare alloc] initWithDirectory:shared];
+    [filesystems addObject:fs];
     put_string(shares[k].tag);
     put_u8(kind);
     put_string(name);
@@ -516,73 +572,94 @@ int main(int argc, char **argv) {
   put_u32(nenv);
   for (int k = 0; k < nenv; k++)
     put_string(env[k]);
-
-  // The guest connects to a socket in a directory of our own, which we lock for as long
-  // as we live.  It is gone once the guest has connected, but a helper killed before
-  // that leaves it behind, for a later helper to remove.
-  const char *tmp = getenv("TMPDIR");
-  tmp = tmp && *tmp ? tmp : "/tmp";
-  remove_stale_dirs(tmp);
-  snprintf(socket_dir, sizeof(socket_dir), "%s/sandbox_vm.XXXXXX", tmp);
-  if (!mkdtemp(socket_dir))
-    die("can't create a directory in %s: %s", tmp, strerror(errno));
-  int dir_fd = open(socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0 || flock(dir_fd, LOCK_EX))
-    die("can't lock %s: %s", socket_dir, strerror(errno));
-  if ((size_t)snprintf(socket_path, sizeof(socket_path), "%s/vm", socket_dir) >= sizeof(socket_path)) {
-    socket_path[0] = 0;
-    die("the temporary directory %s has too long a path for a socket", socket_dir);
-  }
-  struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  memcpy(addr.sun_path, socket_path, strlen(socket_path) + 1);
-  listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || listen(listener, 4))
-    die("can't listen on %s: %s", socket_path, strerror(errno));
-  fcntl(listener, F_SETFD, FD_CLOEXEC);
-
-  atexit(on_exit_guard);
+  config.directorySharingDevices = filesystems;
 
   // All CPUs, and most of the memory: an idle VM only uses what it touches.
   uint64_t memsize = 0;
   size_t size = sizeof(memsize);
   sysctlbyname("hw.memsize", &memsize, &size, NULL, 0);
-  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-  int max_cpus = krun_get_max_vcpus();
-  if (max_cpus > 0 && cpus > max_cpus)
-    cpus = max_cpus;
-  krun_set_log_level(verbose ? 2 : 0);
-  CHECK(krun_set_vm_config(ctx, cpus, memsize ? memsize / 4 * 3 >> 20 : 2048));
+  uint64_t memory = memsize ? memsize / 4 * 3 : 2048ull << 20;
+  memory = MIN(memory, VZVirtualMachineConfiguration.maximumAllowedMemorySize) & ~((1ull << 20) - 1);
+  config.memorySize = MAX(memory, VZVirtualMachineConfiguration.minimumAllowedMemorySize);
+  config.CPUCount = MIN((NSUInteger)sysconf(_SC_NPROCESSORS_ONLN), VZVirtualMachineConfiguration.maximumAllowedCPUCount);
 
-  // The root is virtual: the init, the launcher and mke2fs, and mount points.
-  CHECK(krun_disable_implicit_init(ctx));
-  CHECK(krun_add_virtiofs4(ctx, KRUN_FS_ROOT_TAG, NULL, 0, true, KRUN_SEMANTICS_LINUX_SIMPLIFIED));
-  const char *dirs[] = {"dev", "proc", "sys", "mnt", "tmp"};
-  for (size_t k = 0; k < sizeof(dirs) / sizeof(*dirs); k++)
-    CHECK(krun_fs_add_overlay_dir(ctx, KRUN_FS_ROOT_TAG, dirs[k], 040755));
-  const struct { const char *file, *name; } files[] = {
-    {"sandbox_init", "init.krun"}, {"sandbox", "sandbox"}, {"mke2fs", "mke2fs"}};
-  for (size_t k = 0; k < sizeof(files) / sizeof(*files); k++) {
-    size_t len;
-    void *data = map_file(guest, files[k].file, &len);
-    CHECK(krun_fs_add_overlay_file(ctx, KRUN_FS_ROOT_TAG, files[k].name, data, len, 0100755, false));
-  }
+  // The initramfs's init loads the kernel's modules and starts `sandbox_init`.  The guest's
+  // init never stops the VM itself: if it fails, the kernel panics or resets.
+  VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:guest_file(guest, "Image")];
+  boot.initialRamdiskURL = guest_file(guest, "initramfs");
+  boot.commandLine = [NSString stringWithFormat:@"console=hvc0 rdinit=/init panic=-1%s%s",
+                      verbose ? "" : " quiet", network ? " sandbox.network" : ""];
+  config.bootLoader = boot;
 
   // The guest's console is for the kernel and the init's own messages.
-  CHECK(krun_disable_implicit_console(ctx));
-  if (verbose)
-    CHECK(krun_add_virtio_console_default(ctx, -1, 2, 2));
+  if (verbose) {
+    VZVirtioConsoleDeviceSerialPortConfiguration *console = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
+    int console_pipe[2];
+    pthread_t t;
+    if (pipe(console_pipe) || pthread_create(&t, NULL, copy_console, (void *)(intptr_t)console_pipe[0]))
+      die("can't set up the console: %s", strerror(errno));
+    fcntl(console_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(console_pipe[1], F_SETFD, FD_CLOEXEC);
+    console.attachment = [[VZFileHandleSerialPortAttachment alloc]
+        initWithFileHandleForReading:nil
+                fileHandleForWriting:[[NSFileHandle alloc] initWithFileDescriptor:console_pipe[1] closeOnDealloc:NO]];
+    config.serialPorts = @[console];
+  }
 
-  if (persist_kind != VM_PERSIST_NONE)
-    CHECK(krun_add_disk2(ctx, "persist", persist_kind == VM_PERSIST_NEW ? persist_new : persist_image,
-                         KRUN_DISK_FORMAT_RAW, false));
-  CHECK(krun_add_vsock_port(ctx, VM_PORT, socket_path));
+  // Without a source of entropy, the guest's getrandom() blocks for a second or so after
+  // boot, which mke2fs calls.
+  config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
 
-  // The guest's init never ends the VM itself: if it fails, the guest kernel resets.
-  CHECK(krun_set_reset_exit_code(ctx, 125));
+  if (persist_kind == VM_PERSIST_EXISTING)
+    wait_for_image();
+  if (persist_kind != VM_PERSIST_NONE) {
+    // The image is durable once the guest has synced it: a flush reaches the disk.
+    NSError *error = nil;
+    const char *image = persist_kind == VM_PERSIST_NEW ? persist_new : persist_image;
+    VZDiskImageStorageDeviceAttachment *disk = [[VZDiskImageStorageDeviceAttachment alloc]
+        initWithURL:[NSURL fileURLWithPath:@(image)]
+           readOnly:NO
+        cachingMode:VZDiskImageCachingModeAutomatic
+synchronizationMode:VZDiskImageSynchronizationModeFull
+              error:&error];
+    if (!disk)
+      die("can't attach %s: %s", image, error.localizedDescription.UTF8String);
+    config.storageDevices = @[[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:disk]];
+  }
+
+  if (network) {
+    VZVirtioNetworkDeviceConfiguration *nic = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+    nic.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+    nic.MACAddress = mac_address();
+    config.networkDevices = @[nic];
+  }
+  config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
+
+  NSError *error = nil;
+  if (![config validateWithError:&error])
+    die("can't configure the VM: %s", error.localizedDescription.UTF8String);
 
   pthread_t t;
   if (pthread_create(&t, NULL, control, NULL))
     die("can't create a thread");
-  CHECK(krun_start_enter(ctx));
-  die("the VM didn't start");
+
+  // The VM lives on a queue of its own, and ends when this process does.
+  static Delegate *delegate;
+  static VZVirtualMachine *vm;
+  static VZVirtioSocketListener *listener;
+  delegate = [[Delegate alloc] init];
+  dispatch_queue_t queue = dispatch_queue_create("sandbox_vz", DISPATCH_QUEUE_SERIAL);
+  dispatch_async(queue, ^{
+    vm = [[VZVirtualMachine alloc] initWithConfiguration:config queue:queue];
+    vm.delegate = delegate;
+    listener = [[VZVirtioSocketListener alloc] init];
+    listener.delegate = delegate;
+    [(VZVirtioSocketDevice *)vm.socketDevices[0] setSocketListener:listener forPort:VM_PORT];
+    [vm startWithCompletionHandler:^(NSError *e) {
+      if (e)
+        die("can't start the VM: %s", e.localizedDescription.UTF8String);
+    }];
+  });
+  dispatch_main();
+  }
 }

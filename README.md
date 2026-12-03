@@ -115,10 +115,11 @@ Sandbox.disable_apparmor_userns_restrictions()
 ## macOS
 
 On a Mac with Apple silicon and macOS 14 or later, each command runs in a Linux VM of its
-own, through [libkrun](https://github.com/libkrun/libkrun), with the same launcher as on
-Linux.  The VM takes about 0.2 s to start, uses as many CPUs as the Mac has and as much of
-its memory as the command needs, and is part of the `Cmd`'s process: when that process
-ends, so does the VM.  What differs from Linux:
+own, through Apple's Virtualization.framework, with the same launcher as on Linux.  The
+VM takes about 0.5 s to start (on an M1, 0.2 s of it for DHCP), uses as many CPUs as the Mac has and as much of its memory
+as the command needs, and ends with the `Cmd`'s process.  The helper that starts it, and
+the kernel and initramfs it boots, are built by `deps/build_local_sandbox.jl`.  What
+differs from Linux:
 
 * The host paths in a config are shared with the VM.  A bind is as case-insensitive as
   the volume it is on, which on macOS it usually is; what an overlay adds is
@@ -131,7 +132,7 @@ ends, so does the VM.  What differs from Linux:
   no job control.
 * A bind of a host device node or socket is an error.  The defaults, such as `/dev/null`,
   are the VM's.
-* The network is macOS's: connections from the sandbox are made by macOS, as the user.
+* The network is a NAT that macOS provides, as for other VMs.
 * `mode=:sudo` isn't supported, nor are `multiarch` platforms other than aarch64.
 
 ## What the sandbox isolates
