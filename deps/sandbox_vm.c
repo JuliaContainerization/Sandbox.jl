@@ -5,13 +5,16 @@
 // with its exit code, or killed by the same signal.  If the VM ends without a status,
 // it exits with 125.
 //
+// When its standard streams are all one terminal, the command gets a terminal in the VM, as
+// with `docker run -t`, and ours is raw while the command runs, so that what the user
+// types, Ctrl-C and Ctrl-Z included, goes to the command as it is.
+//
 //   sandbox_vm --guest DIR [--verbose] [--persist DIR] [--share TAG=PATH]...
 //              [--rw-share TAG=PATH]... [--env NAME=VALUE]... -- LAUNCHER_ARGS...
 //
 // DIR holds the guest's static `sandbox_init`, `sandbox` (the launcher) and `mke2fs`.  The
 // guest mounts a share at /mnt/TAG; a PATH that is a file is shared through its directory
 // and appears as that file, and a PATH that doesn't exist is left out.
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -31,7 +34,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/ioctl.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,9 +77,31 @@ static bool forwarded_signals[NSIG];
 // The output streams' threads write a byte here when they are done.
 static int done_pipe[2] = {-1, -1};
 
-// The request, as the guest reads it.
+// The request, as the guest reads it, and where in it the terminal's size goes.
 static char *request;
-static size_t request_len, request_cap;
+static size_t request_len, request_cap, request_size_at;
+
+// Whether the command runs on a terminal, our terminal's own settings, and whether it is
+// raw now.
+static bool tty = false;
+static struct termios saved_termios;
+static volatile bool raw = false;
+
+static void make_raw(void) {
+  if (raw || tcgetattr(0, &saved_termios))
+    return;
+  struct termios t = saved_termios;
+  cfmakeraw(&t);
+  if (tcsetattr(0, TCSANOW, &t) == 0)
+    raw = true;
+}
+
+static void restore_terminal(void) {
+  if (raw) {
+    tcsetattr(0, TCSANOW, &saved_termios);
+    raw = false;
+  }
+}
 
 static void cleanup(void) {
   if (socket_path[0]) { unlink(socket_path); socket_path[0] = 0; }
@@ -82,6 +109,7 @@ static void cleanup(void) {
 }
 
 static void die(const char *fmt, ...) {
+  restore_terminal();
   va_list ap;
   va_start(ap, fmt);
   fprintf(stderr, "sandbox: ");
@@ -96,6 +124,7 @@ static void die(const char *fmt, ...) {
 // Ends this process as the command ended: by its signal, with the default action.
 static void die_by(int sig) {
   cleanup();
+  restore_terminal();
   have_status = true;
   signal(sig, SIG_DFL);
   sigset_t set;
@@ -116,6 +145,7 @@ static void on_signal(int sig) {
 // libkrun exits the process when the VM ends, which is never how the command ended.
 static void on_exit_guard(void) {
   if (!have_status) {
+    restore_terminal();
     fprintf(stderr, "sandbox: the VM ended without a status\n");
     cleanup();
     _exit(125);
@@ -127,8 +157,7 @@ static int write_all(int fd, const void *buf, size_t len) {
     ssize_t n = write(fd, (const char *)buf + done, len - done);
     if (n < 0 && errno == EINTR)
       continue;
-    // libkrun makes the console's output non-blocking, and with --verbose that is our
-    // stderr, which shares the flag with the command's stderr
+    // Whoever shares our output's open file description may have made it non-blocking
     if (n < 0 && errno == EAGAIN) {
       struct pollfd p = {fd, POLLOUT, 0};
       poll(&p, 1, -1);
@@ -180,8 +209,9 @@ static int send_message(uint8_t type, const char *data, uint32_t len) {
 }
 
 // The standard streams, one thread each.  `complete` says that an output stream ended
-// with its end chunk, rather than with a lost connection.
-struct stream { int fd, conn; char kind; pthread_t thread; bool complete; };
+// with its end chunk, rather than with a lost connection, and `error` is why writing it
+// failed, other than its reader being gone.
+struct stream { int fd, conn; char kind; pthread_t thread; bool complete; int error; };
 
 // Tells the guest that `n` more bytes of an output stream are through.
 static void credit(struct stream *s, uint32_t n) {
@@ -198,6 +228,12 @@ static void *relay(void *arg) {
       ssize_t n = read(s->fd, buf, sizeof(buf));
       if (n < 0 && errno == EINTR)
         continue;
+      // Our input may be non-blocking too (see `write_all`)
+      if (n < 0 && errno == EAGAIN) {
+        struct pollfd p = {s->fd, POLLIN, 0};
+        poll(&p, 1, -1);
+        continue;
+      }
       uint32_t len = n > 0 ? n : 0;
       if (write_all(s->conn, &len, 4) || write_all(s->conn, buf, len) || len == 0)
         return NULL;
@@ -223,7 +259,10 @@ static void *relay(void *arg) {
         goto done;
       len -= n;
       if (writing && write_all(s->fd, buf, n)) {
-        // The reader is gone: the guest closes the command's end of the pipe.
+        // The guest closes the command's end of the pipe.  That is all when the reader
+        // is gone, as on Linux; another error fails the run.
+        if (errno != EPIPE)
+          __atomic_store_n(&s->error, errno, __ATOMIC_RELAXED);
         writing = false;
         send_message(VM_MSG_CLOSED, &s->kind, 1);
       }
@@ -235,30 +274,60 @@ done:
   return NULL;
 }
 
+static void get_size(uint16_t size[2]) {
+  struct winsize ws = {0};
+  ioctl(1, TIOCGWINSZ, &ws);
+  size[0] = ws.ws_row;
+  size[1] = ws.ws_col;
+}
+
+// Handles a signal about our terminal, and returns whether it was one.
+static bool terminal_signal(int sig) {
+  if (!tty || sig != SIGWINCH)
+    return false;
+  uint16_t size[2];
+  get_size(size);
+  send_message(VM_MSG_WINSIZE, (const char *)size, 4);
+  return true;
+}
+
 // How long the VM may take to boot and connect.
 #define BOOT_TIMEOUT 60
 
-static int accept_stream(char *kind, time_t deadline) {
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// Waits until `fd` is readable, while the VM boots.  The command hasn't started, so a
+// signal ends the run here.
+static void boot_wait(int fd, double deadline) {
   for (;;) {
-    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {listener, POLLIN, 0}};
-    time_t left = deadline - time(NULL);
+    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {fd, POLLIN, 0}};
+    double left = deadline - now();
     if (left <= 0)
       die("the VM didn't start within %d seconds", BOOT_TIMEOUT);
-    if (poll(p, 2, left * 1000) <= 0)
+    if (poll(p, 2, (int)(left * 1000) + 1) <= 0)
       continue;
-    if (p[0].revents) {
-      // The command hasn't started: end the run here.
-      unsigned char sig;
-      if (read(signal_pipe[0], &sig, 1) == 1)
-        die_by(sig);
-    }
-    if (p[1].revents) {
-      int conn = accept(listener, NULL, NULL);
-      if (conn < 0)
-        continue;
-      if (read_all(conn, kind, 1)) { close(conn); continue; }
+    unsigned char sig;
+    if (p[0].revents && read(signal_pipe[0], &sig, 1) == 1)
+      die_by(sig);
+    if (p[1].revents)
+      return;
+  }
+}
+
+static int accept_stream(char *kind, double deadline) {
+  for (;;) {
+    boot_wait(listener, deadline);
+    int conn = accept(listener, NULL, NULL);
+    if (conn < 0)
+      continue;
+    boot_wait(conn, deadline);
+    if (read(conn, kind, 1) == 1)
       return conn;
-    }
+    close(conn);
   }
 }
 
@@ -266,7 +335,7 @@ static void *control(void *arg) {
   (void)arg;
   int conns[4] = {-1, -1, -1, -1};
   const char kinds[4] = {VM_STREAM_CONTROL, VM_STREAM_STDIN, VM_STREAM_STDOUT, VM_STREAM_STDERR};
-  time_t deadline = time(NULL) + BOOT_TIMEOUT;
+  double deadline = now() + BOOT_TIMEOUT;
   for (int got = 0; got < 4;) {
     char kind;
     int conn = accept_stream(&kind, deadline);
@@ -280,6 +349,13 @@ static void *control(void *arg) {
   cleanup();
 
   ctl = conns[0];
+  if (tty) {
+    signal(SIGWINCH, on_signal);
+    uint16_t size[2];
+    get_size(size);
+    memcpy(request + request_size_at, size, 4);
+    make_raw();
+  }
   if (send_message(VM_MSG_REQUEST, request, request_len))
     die("lost the VM");
   struct stream streams[3] = {{.fd = 0, .conn = conns[1], .kind = VM_STREAM_STDIN},
@@ -295,7 +371,7 @@ static void *control(void *arg) {
       continue;
     if (p[0].revents) {
       unsigned char sig;
-      if (read(signal_pipe[0], &sig, 1) == 1 && signal_name(sig)) {
+      if (read(signal_pipe[0], &sig, 1) == 1 && !terminal_signal(sig) && signal_name(sig)) {
         send_message(VM_MSG_SIGNAL, signal_name(sig), strlen(signal_name(sig)));
         forwarded_signals[sig] = true;
       }
@@ -330,23 +406,41 @@ static void *control(void *arg) {
       }
       // All output first, then the status.  But a command killed by a signal we passed
       // on was cancelled: as on Linux, it ends without waiting for its output to be read,
-      // and so does one whose output is still unread when another signal comes.
+      // which gets a second to go through, as what the command wrote last may say why it
+      // ended.  Another signal ends the wait at once.
+      bool cancelled = sig && forwarded_signals[sig];
+      double deadline = now() + 1;
       int ended = 0;
-      while (!(sig && forwarded_signals[sig]) && ended < 2) {
+      while (ended < 2) {
+        double left = deadline - now();
+        if (cancelled && left <= 0)
+          break;
         struct pollfd w[2] = {{signal_pipe[0], POLLIN, 0}, {done_pipe[0], POLLIN, 0}};
-        if (poll(w, 2, -1) < 0)
+        if (poll(w, 2, cancelled ? (int)(left * 1000) + 1 : -1) <= 0)
           continue;
-        if (w[0].revents)
+        unsigned char s;
+        if (w[0].revents && read(signal_pipe[0], &s, 1) == 1 && !terminal_signal(s))
           break;
         char b;
         if (w[1].revents && read(done_pipe[0], &b, 1) == 1)
           ended++;
       }
-      if (ended == 2 && !(streams[1].complete && streams[2].complete))
-        die("lost some of the command's output");
+      if (ended == 2) {
+        pthread_join(streams[1].thread, NULL);
+        pthread_join(streams[2].thread, NULL);
+        if (!(streams[1].complete && streams[2].complete))
+          die("lost some of the command's output");
+      }
+      // (a stream may still be relayed, if the wait ended early)
+      for (int k = 1; k < 3; k++) {
+        int error = __atomic_load_n(&streams[k].error, __ATOMIC_RELAXED);
+        if (error)
+          die("writing %s: %s", k == 1 ? "stdout" : "stderr", strerror(error));
+      }
       have_status = true;
       if (sig)
         die_by(sig);
+      restore_terminal();
       if (message)
         fprintf(stderr, "sandbox: %s\n", message);
       cleanup();
@@ -357,8 +451,12 @@ static void *control(void *arg) {
   }
 }
 
-// Locks the persist directory for this run, and prepares its image.
+// Locks the persist directory for this run, creating it as the launcher does on Linux,
+// and prepares its image.
 static uint8_t open_persist(const char *dir) {
+  int err = mkpath_np(dir, 0777);
+  if (err && err != EEXIST)
+    die("can't create the persist directory %s: %s", dir, strerror(err));
   persist_dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (persist_dir_fd < 0)
     die("can't open the persist directory %s: %s", dir, strerror(errno));
@@ -367,10 +465,17 @@ static uint8_t open_persist(const char *dir) {
       die("the persist directory %s is in use by another sandbox", dir);
     die("can't lock the persist directory %s: %s", dir, strerror(errno));
   }
-  snprintf(persist_image, sizeof(persist_image), "%s/state.img", dir);
-  snprintf(persist_new, sizeof(persist_new), "%s/state.img.new", dir);
-  if (access(persist_image, F_OK) == 0)
+  if ((size_t)snprintf(persist_image, sizeof(persist_image), "%s/state.img", dir) >= sizeof(persist_image) ||
+      (size_t)snprintf(persist_new, sizeof(persist_new), "%s/state.img.new", dir) >= sizeof(persist_new))
+    die("the persist directory %s has too long a path", dir);
+  struct stat st;
+  if (stat(persist_image, &st) == 0) {
+    if (!S_ISREG(st.st_mode))
+      die("%s isn't a file", persist_image);
     return VM_PERSIST_EXISTING;
+  }
+  if (errno != ENOENT)
+    die("can't use %s: %s", persist_image, strerror(errno));
   // A new image is formatted under another name, so that a run killed before it is
   // formatted leaves nothing that later runs would take for an image.
   if (unlink(persist_new) && errno != ENOENT)
@@ -380,33 +485,6 @@ static uint8_t open_persist(const char *dir) {
     die("can't create %s: %s", persist_new, strerror(errno));
   close(fd);
   return VM_PERSIST_NEW;
-}
-
-// Removes the socket directories of helpers that are gone: unlocked, and older than any
-// helper takes to lock its own.
-static void remove_stale_dirs(const char *tmp) {
-  DIR *d = opendir(tmp);
-  if (!d)
-    return;
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (strncmp(e->d_name, "sandbox_vm.", 11) != 0)
-      continue;
-    char dir[PATH_MAX], sock[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s/%s", tmp, e->d_name);
-    struct stat st;
-    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-      continue;
-    if (fstat(fd, &st) == 0 && st.st_uid == getuid() && time(NULL) - st.st_mtime > 60 &&
-        flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      snprintf(sock, sizeof(sock), "%s/vm", dir);
-      unlink(sock);
-      rmdir(dir);
-    }
-    close(fd);
-  }
-  closedir(d);
 }
 
 static void *map_file(const char *dir, const char *name, size_t *len) {
@@ -426,7 +504,21 @@ static void *map_file(const char *dir, const char *name, size_t *len) {
 
 #define CHECK(call) do { int r_ = (call); if (r_ < 0) die("%s: %s", #call, strerror(-r_)); } while (0)
 
+// Whether our standard streams are all one terminal, which the command's are then too:
+// the same device, or our controlling terminal, which /dev/tty is a device of its own for.
+static bool on_terminal(void) {
+  struct stat st[3];
+  bool controlling = true;
+  for (int fd = 0; fd < 3; fd++) {
+    if (!isatty(fd) || fstat(fd, &st[fd]))
+      return false;
+    controlling = controlling && tcgetpgrp(fd) >= 0;
+  }
+  return controlling || (st[0].st_rdev == st[1].st_rdev && st[0].st_rdev == st[2].st_rdev);
+}
+
 int main(int argc, char **argv) {
+  tty = on_terminal();
   // Signals wait in a pipe until the guest can take them, or end the run before that.
   if (pipe(signal_pipe) || pipe(done_pipe))
     die("pipe: %s", strerror(errno));
@@ -483,6 +575,9 @@ int main(int argc, char **argv) {
   put_u32(getuid());
   put_u32(getgid());
   put_u8(persist_kind);
+  put_u8(tty);
+  request_size_at = request_len;
+  put_u32(0);  // rows and columns, once the VM is up
   int ctx = krun_create_ctx();
   CHECK(ctx);
   uint32_t nshared = 0;
@@ -524,18 +619,13 @@ int main(int argc, char **argv) {
   for (int k = 0; k < nenv; k++)
     put_string(env[k]);
 
-  // The guest connects to a socket in a directory of our own, which we lock for as long
-  // as we live.  It is gone once the guest has connected, but a helper killed before
-  // that leaves it behind, for a later helper to remove.
+  // The guest connects to a socket in a directory of our own, which is gone once the
+  // guest has connected.  A helper killed before that leaves it behind.
   const char *tmp = getenv("TMPDIR");
   tmp = tmp && *tmp ? tmp : "/tmp";
-  remove_stale_dirs(tmp);
   snprintf(socket_dir, sizeof(socket_dir), "%s/sandbox_vm.XXXXXX", tmp);
   if (!mkdtemp(socket_dir))
     die("can't create a directory in %s: %s", tmp, strerror(errno));
-  int dir_fd = open(socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0 || flock(dir_fd, LOCK_EX))
-    die("can't lock %s: %s", socket_dir, strerror(errno));
   if ((size_t)snprintf(socket_path, sizeof(socket_path), "%s/vm", socket_dir) >= sizeof(socket_path)) {
     socket_path[0] = 0;
     die("the temporary directory %s has too long a path for a socket", socket_dir);
@@ -578,8 +668,10 @@ int main(int argc, char **argv) {
 
   // The guest's console is for the kernel and the init's own messages.
   CHECK(krun_disable_implicit_console(ctx));
+  // Without descriptors, libkrun logs the console, as it does when they aren't terminals:
+  // it would make a terminal raw and non-blocking, and leave it so when we exit.
   if (verbose)
-    CHECK(krun_add_virtio_console_default(ctx, -1, 2, 2));
+    CHECK(krun_add_virtio_console_default(ctx, -1, -1, -1));
 
   if (persist_kind != VM_PERSIST_NONE)
     CHECK(krun_add_disk2(ctx, "persist", persist_kind == VM_PERSIST_NEW ? persist_new : persist_image,

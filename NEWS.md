@@ -15,8 +15,17 @@ The Docker executor, which 2.x used where user namespaces were unavailable, is g
 never worked on Windows (#145).  On macOS it baked overlays into an image, but didn't
 support read-only overlays, the tmpfs size or overlays of several directories, and
 persisted by committing the container.  On macOS, Sandbox.jl 3 runs the Linux launcher in
-a VM of its own instead, with all of the config.  On Windows, run Sandbox.jl in WSL2
-(#178).
+a VM of its own instead, with all of the config, and with a terminal when run from one.
+On Windows, run Sandbox.jl in WSL2 (#178).
+
+What only the Docker executor could do is gone with it:
+
+- Intel Macs, and hosts with Docker but without user namespaces.
+- Executables for another architecture than the host's, which Docker Desktop emulates: on
+  a Mac, an x86_64 rootfs doesn't run.
+
+BinaryBuilder.jl (as opposed to BinaryBuilder2) is unaffected: BinaryBuilderBase doesn't
+use Sandbox.jl, and runs builds on macOS with a Docker runner of its own.
 
 ### Upgrading
 

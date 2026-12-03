@@ -16,36 +16,52 @@ function sandbox_run_in(config, cmd; stdin=devnull)
 end
 helper_dirs() = filter(startswith("sandbox_vm."), readdir(tempdir()))
 
-# Starts `script`, waits until it prints "ready", sends `sig`, and returns the process.
-function signal_when_ready(script, sig; kwargs...)
+# Starts `script`, waits until it prints "ready", sends `sig`, and returns the process and
+# what it printed after, which it reads after `delay` seconds.  A run that takes over
+# `timeout` seconds is killed.
+function signal_when_ready(script, sig; timeout=30, delay=0, kwargs...)
     p = open(command(vm_config(; kwargs...), `/bin/sh -c $(script)`), "r")
-    while !eof(p) && readline(p) != "ready" end
-    @test process_running(p)
-    kill(p, sig)
-    wait(p)
-    return p
+    timer = Timer(_ -> kill(p, Base.SIGKILL), timeout)
+    try
+        while !eof(p) && readline(p) != "ready" end
+        @test process_running(p)
+        kill(p, sig)
+        sleep(delay)
+        output = read(p, String)
+        wait(p)
+        return p, output
+    finally
+        close(timer)
+        process_running(p) && kill(p, Base.SIGKILL)
+        wait(p)
+    end
 end
 
 @testset "VM" begin
     leftovers = helper_dirs()
 
     @testset "status and signals" begin
-        p = signal_when_ready("trap 'exit 0' TERM; echo ready; sleep 100 & wait", Base.SIGTERM)
+        p, _ = signal_when_ready("trap 'exit 0' TERM; echo ready; sleep 100 & wait", Base.SIGTERM)
         @test (p.exitcode, p.termsignal) == (0, 0)
-        p = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGTERM)
+        p, _ = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGTERM)
         @test p.termsignal == Base.SIGTERM
-        p = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGINT)
+        p, _ = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGINT)
         @test p.termsignal == Base.SIGINT
+        # What a command that a signal ends writes last is there, even if it takes a moment
+        # to be read: more than our pipe holds, but not more than the VM's
+        p, out = signal_when_ready("trap 'seq 1 20000; trap - TERM; kill -TERM \$\$' TERM; echo ready; sleep 100 & wait",
+                                   Base.SIGTERM; delay=0.3)
+        @test (p.termsignal, out) == (Base.SIGTERM, join(1:20000, '\n') * '\n')
         # A signal the command handles doesn't cut its output short
-        p = open(command(vm_config(), `/bin/sh -c "trap 'seq 1 20000; exit 0' USR1; echo ready; sleep 100 & wait"`), "r")
-        @test readline(p) == "ready"
-        kill(p, 30)  # SIGUSR1 on macOS
-        @test read(p, String) == join(1:20000, '\n') * '\n'
-        wait(p)
+        p, out = signal_when_ready("trap 'seq 1 20000; exit 0' USR1; echo ready; sleep 100 & wait", 30)  # SIGUSR1 on macOS
+        @test out == join(1:20000, '\n') * '\n'
         @test (p.exitcode, p.termsignal) == (0, 0)
         p = vm_run(`/bin/sh -c 'exit 143'`)[1]
         @test (p.exitcode, p.termsignal) == (143, 0)
         @test vm_run(`/bin/sh -c 'kill -KILL $$'`)[1].termsignal == Base.SIGKILL
+        # A signal that macOS doesn't have (SIGPWR, 30 on Linux) ends the run as a shell says
+        p = vm_run(`/bin/sh -c 'kill -PWR $$'`)[1]
+        @test (p.exitcode, p.termsignal) == (128 + 30, 0)
     end
 
     @testset "killed while starting, after $(delay) s" for delay in (0.0, 0.05, 0.1, 0.2)
@@ -79,6 +95,28 @@ end
             @test readdir(persist) == ["state.img"]
         finally
             remove_persist(persist, :userns)
+        end
+
+        # As on Linux, a missing directory is created
+        parent = new_persist_dir()
+        try
+            persist = joinpath(parent, "a", "b")
+            @test success(vm_run(`/bin/true`; persist)[1])
+            @test readdir(persist) == ["state.img"]
+            # An image that isn't a file is an error, and so is a directory whose image
+            # paths would be too long
+            rm(joinpath(persist, "state.img"))
+            mkdir(joinpath(persist, "state.img"))
+            q, out, err = vm_run(`/bin/true`; persist)
+            @test q.exitcode == 125
+            @test occursin("isn't a file", err)
+            persist = mkpath(joinpath(parent, "x"^200, "x"^200, "x"^200, "x"^200,
+                                      "x"^(1012 - length(parent) - 4 * 201 - 1)))
+            q, out, err = vm_run(`/bin/true`; persist)
+            @test q.exitcode == 125
+            @test occursin("too long a path", err)
+        finally
+            remove_persist(parent, :userns)
         end
     end
 
@@ -179,6 +217,16 @@ end
         @test readline(p) == "y"
         close(p)
         @test timedwait(() -> !process_running(p), 10) == :ok
+        @test p.termsignal == Base.SIGPIPE
+        # Output that can't be written for another reason fails the run
+        mktemp() do path, io
+            err = IOBuffer()
+            p = open(path, "r") do readonly
+                run(pipeline(ignorestatus(command(vm_config(), `/bin/echo hi`)); stdout=readonly, stderr=err))
+            end
+            @test p.exitcode == 125
+            @test occursin("sandbox: writing stdout: Bad file descriptor", String(take!(err)))
+        end
         # Output that nobody reads doesn't keep a signal from ending the command
         p = open(command(vm_config(), `/usr/bin/yes`), "r")
         sleep(1)
@@ -205,6 +253,136 @@ end
         @test read(command(vm_config(), `/bin/sh -c 'seq 1 100000; exit 3'`) |> ignorestatus, String) ==
               join(1:100000, '\n') * '\n'
     end
+
+    # On a terminal, the command gets one of its own in the VM.  `pty_driver.py` plays the
+    # terminal, which Julia can't make.
+    quietly(cmd) = success(pipeline(cmd; stdout=IOBuffer(), stderr=IOBuffer()))
+    python = Sys.which("python3")
+    if python === nothing || !(try quietly(`$(python) -c ''`) catch; false end)
+        @warn "Skipping the terminal tests, which need python3"
+    else @testset "terminal" begin
+        # Plays `script` against `cmd` in a sandbox on a new terminal
+        function on_terminal(script, cmd; env=Dict{String,String}(), kwargs...)
+            env = merge(Dict("PATH" => default_path, "PS1" => "PROMPT> ", "TERM" => "dumb"), env)
+            c = command(vm_config(; env, kwargs...), cmd)
+            return play(script, c.exec, c.env)
+        end
+        function play(script, argv, env)
+            mktemp() do path, io
+                foreach(v -> occursin('\n', v) || println(io, "env ", v), env)
+                print(io, script)
+                close(io)
+                out = read(`$(python) -I $(joinpath(@__DIR__, "pty_driver.py")) $(path) $(argv)`, String)
+                header, output = split(out, "\n---\n"; limit=2)
+                m = match(r"^status=(\S+) restored=(\S) error=(.*)$", header)
+                return (; status=m[1], restored=m[2] == "1", error=m[3], output)
+            end
+        end
+
+        # All three streams are the terminal, of the host's size and following it, and
+        # the command's status is the run's
+        r = on_terminal("""
+            size 30 90
+            expect ready
+            resize 50 100
+            expect resized
+            """, `/bin/bash -c 'for f in 0 1 2; do test -t $f && echo tty$f; done; stty size
+                                echo via-tty > /dev/tty; echo err >&2; echo ready
+                                while [ "$(stty size)" != "50 100" ]; do sleep 0.1; done
+                                echo resized; exit 3'`)
+        @test (r.status, r.restored, r.error) == ("3", true, "-")
+        @test occursin("tty0\r\ntty1\r\ntty2\r\n30 90\r\nvia-tty\r\nerr\r\nready\r\nresized\r\n", r.output)
+
+        # Job control: Ctrl-C and Ctrl-Z reach the foreground job, not the shell.  (The
+        # quotes keep the echo of what is typed from matching what the command prints.)
+        r = on_terminal(raw"""
+            expect PROMPT>
+            send set -o | grep monitor\r
+            expect monitor\s+on
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x03
+            expect PROMPT>
+            send echo status=$?\r
+            expect status=130
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x1a
+            expect Stopped
+            expect PROMPT>
+            send kill -9 %1\r
+            expect PROMPT>
+            send echo ba""ck\r
+            expect back
+            expect PROMPT>
+            send exit 7\r
+            """, `/bin/bash --norc -i`)
+        @test (r.status, r.restored, r.error) == ("7", true, "-")
+
+        # Output, more than the VM's window, is intact but for the terminal's line endings
+        r = on_terminal("", `/usr/bin/seq 1 100000`)
+        @test (r.status, r.restored) == ("0", true)
+        @test r.output == join(1:100000, "\r\n") * "\r\n"
+
+        # With stderr on another terminal, the standard streams are pipes.  (macOS keeps
+        # DYLD_* variables from reaching python, so the helper's come as an argument.)
+        c = command(vm_config(), `/bin/sh -c 'test -t 0 && echo tty || echo piped'`)
+        dyld = only(filter(startswith("DYLD_FALLBACK_LIBRARY_PATH="), c.env))
+        other_stderr = """
+            import os, sys
+            m, s = os.openpty()
+            os.set_inheritable(m, True)
+            os.dup2(s, 2)
+            os.execve(sys.argv[2], sys.argv[2:], dict(os.environ, DYLD_FALLBACK_LIBRARY_PATH=sys.argv[1]))
+            """
+        r = play("expect piped\n", [python, "-I", "-c", other_stderr, split(dyld, '=', limit=2)[2], c.exec...], c.env)
+        @test (r.status, r.error) == ("0", "-")
+        # but not with stderr on /dev/tty, which is the same terminal
+        dev_tty = replace(other_stderr, "m, s = os.openpty()" => "s = os.open('/dev/tty', os.O_RDWR)",
+                          "os.set_inheritable(m, True)\n" => "")
+        r = play("expect tty\n", [python, "-I", "-c", dev_tty, split(dyld, '=', limit=2)[2], c.exec...], c.env)
+        @test (r.status, r.error) == ("0", "-")
+
+        # A signal for the helper ends the command, and the terminal is as it was
+        r = on_terminal("expect ready\nsignal $(Int(Base.SIGTERM))\n", `/bin/sh -c 'echo ready; sleep 100'`)
+        @test (r.status, r.restored) == ("-$(Int(Base.SIGTERM))", true)
+
+        # As `run` from a Julia on a terminal does it.  With stdout or stderr elsewhere,
+        # the standard streams are pipes, as without a terminal.
+        code = """
+            using Sandbox
+            config = SandboxConfig(; rootfs=Sandbox.debian_rootfs(),
+                                   env=Dict("PATH" => "$(default_path)", "PS1" => "PROMPT> ", "TERM" => "dumb"))
+            check = Sandbox.command(config, `/bin/sh -c 'test -t 0 && echo tty || echo piped'`)
+            print(read(check, String))
+            run(pipeline(check; stderr=IOBuffer()))
+            p = run(ignorestatus(Sandbox.command(config, `/bin/bash --norc -i`)))
+            println("julia: ", p.exitcode)
+            # libkrun's console, on the terminal, leaves it and our stderr as they were
+            verbose = SandboxConfig(; rootfs=Sandbox.debian_rootfs(), verbose=true)
+            run(pipeline(Sandbox.command(verbose, `/bin/true`); stdout=IOBuffer()))
+            F_GETFL, O_NONBLOCK = 3, 0x4  # macOS's
+            println("non-blocking: ", ccall(:fcntl, Cint, (Cint, Cint), 2, F_GETFL) & O_NONBLOCK != 0)
+            """
+        julia = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no`
+        @test quietly(`$(julia) -e 'using Sandbox'`)  # precompiled, before the timeouts start
+        julia = `$(julia) -e $(code)`
+        r = play(raw"""
+            expect piped
+            expect piped
+            expect PROMPT>
+            send sh -c 'echo run""ning; exec sleep 100'\r
+            expect running
+            send \x03
+            expect PROMPT>
+            send exit 5\r
+            expect julia: 5
+            expect non-blocking: false
+            """, julia.exec, ["$(k)=$(v)" for (k, v) in ENV])
+        @test (r.status, r.restored, r.error) == ("0", true, "-")
+    end end
 
     @testset "arguments and environment" begin
         args = ["", " ", "a b", "'\"\$x`", "line\nbreak", "tab\there", "ünïcødé", "x"^100_000, "--", "-e"]

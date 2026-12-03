@@ -85,13 +85,13 @@ run(config, `/usr/bin/curl --version`)
 Sandbox.remove_persist(persist)
 ```
 
-The directory is yours: Sandbox.jl creates what it needs in it, and only one sandbox at
-a time may use it.  On Linux, that is overlayfs's directories (`upper/` and `work/`, with
-a subdirectory per overlay, and `xattrs`), so the directory must be on a filesystem that
-can hold an upper layer (not ZFS, nor another overlayfs, such as the root of a sandbox).
-On macOS, it is a disk image, `state.img`, sparse, of up to 256 GiB.
-`Sandbox.remove_persist` removes the directory, including the work directories that
-overlayfs makes unreadable.
+Give it a directory of its own: Sandbox.jl creates the directory and what it needs in it,
+and only one sandbox at a time may use it.  On Linux, that is overlayfs's directories
+(`upper/` and `work/`, with a subdirectory per overlay, and `xattrs`), so the directory
+must be on a filesystem that can hold an upper layer (not ZFS, nor another overlayfs, such
+as the root of a sandbox).  On macOS, it is a disk image, `state.img`, sparse, of up to
+256 GiB, which a first run makes as `state.img.new`.  `Sandbox.remove_persist` removes the
+directory, including the work directories that overlayfs makes unreadable.
 
 ## Privileges
 
@@ -116,23 +116,35 @@ Sandbox.disable_apparmor_userns_restrictions()
 
 On a Mac with Apple silicon and macOS 14 or later, each command runs in a Linux VM of its
 own, through [libkrun](https://github.com/libkrun/libkrun), with the same launcher as on
-Linux.  The VM takes about 0.2 s to start, uses as many CPUs as the Mac has and as much of
-its memory as the command needs, and is part of the `Cmd`'s process: when that process
-ends, so does the VM.  What differs from Linux:
+Linux.  The VM takes about 0.2 s to start, can use all of the Mac's CPUs and three quarters
+of its memory, of which it takes what the command uses, and is part of the `Cmd`'s
+process: when that process ends, so does the VM.  What differs from Linux:
 
 * The host paths in a config are shared with the VM.  A bind is as case-insensitive as
   the volume it is on, which on macOS it usually is; what an overlay adds is
   case-sensitive.  Every file operation on a shared path is a round trip to macOS, so
   reading large trees from the host (a rootfs, the lower layers of overlays) is slower
-  than on Linux.
-* A persist directory holds a disk image (see [Persistence](#persistence)).
-* Only the standard streams reach the command, not other file descriptors, and they are
-  pipes in the VM even when they are a terminal outside: `isatty` is false, and there is
-  no job control.
+  than on Linux.  A bind of a single file shares its directory with the VM: the sandbox
+  sees only the file, but the VM, whose kernel and init are Sandbox.jl's, could reach the
+  rest of the directory.
+* A persist directory holds a disk image (see [Persistence](#persistence)).  Killing the
+  `Cmd`'s process with `SIGKILL` is a power loss for the VM: the image may lose what the
+  run wrote last.
+* Only the standard streams reach the command, not other file descriptors.  When all
+  three are the same terminal, as with ``run(config, `/bin/bash -l`)`` from one, the
+  command gets a terminal of the same size in the VM, as with `docker run -t`, and keys
+  such as Ctrl-C go to the command rather than to Julia.  As with Docker, a `SIGKILL`
+  leaves that terminal raw (`reset` restores it).  Otherwise the streams are pipes, and
+  stdin may be read ahead of what the command reads.
 * A bind of a host device node or socket is an error.  The defaults, such as `/dev/null`,
   are the VM's.
-* The network is macOS's: connections from the sandbox are made by macOS, as the user.
-* `mode=:sudo` isn't supported, nor are `multiarch` platforms other than aarch64.
+* `/sys`, the cgroups and the network namespace that the sandbox shares are the VM's, not
+  macOS's (see [What the sandbox isolates](#what-the-sandbox-isolates)).  Connections from
+  the sandbox are made by macOS, as the user, so raw sockets, such as ping's, don't work.
+* A command killed by a signal that macOS doesn't have, such as `SIGPWR` or a real-time
+  signal, ends with exit code 128 plus the signal's Linux number, as a shell reports it.
+* `mode=:sudo` isn't supported, nor are `multiarch` platforms other than aarch64: there is
+  no emulation, so an x86_64 rootfs doesn't run.
 
 ## What the sandbox isolates
 

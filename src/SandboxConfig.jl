@@ -178,6 +178,8 @@ sandbox.  Shorthand for `run(Sandbox.command(config, cmd); wait)` after
 [`Sandbox.register_multiarch(config)`](@ref Sandbox.register_multiarch).
 """
 function Base.run(config::SandboxConfig, cmd::Cmd; wait::Bool=true)
+    # the command first, which rejects what the host can't run (on macOS, other architectures)
+    sandboxed = command(config, cmd)
     register_multiarch(config)
-    return run(command(config, cmd); wait)
+    return run(sandboxed; wait)
 end
