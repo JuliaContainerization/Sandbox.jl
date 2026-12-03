@@ -110,8 +110,14 @@ end
             q, out, err = vm_run(`/bin/true`; persist)
             @test q.exitcode == 125
             @test occursin("isn't a file", err)
-            persist = mkpath(joinpath(parent, "x"^200, "x"^200, "x"^200, "x"^200,
-                                      "x"^(1012 - length(parent) - 4 * 201 - 1)))
+            # (a path of 1012 bytes, so that `state.img` fits in PATH_MAX and
+            # `state.img.new` doesn't, from a parent of any length)
+            left, parts = 1012 - length(parent), String[]
+            while left > 202
+                push!(parts, "x"^200)
+                left -= 201
+            end
+            persist = mkpath(joinpath(parent, parts..., "x"^(left - 1)))
             q, out, err = vm_run(`/bin/true`; persist)
             @test q.exitcode == 125
             @test occursin("too long a path", err)
