@@ -326,6 +326,25 @@ end
         @test (r.status, r.restored) == ("0", true)
         @test r.output == join(1:100000, "\r\n") * "\r\n"
 
+        # With stderr on another terminal, the standard streams are pipes.  (macOS keeps
+        # DYLD_* variables from reaching python, so the helper's come as an argument.)
+        c = command(vm_config(), `/bin/sh -c 'test -t 0 && echo tty || echo piped'`)
+        dyld = only(filter(startswith("DYLD_FALLBACK_LIBRARY_PATH="), c.env))
+        other_stderr = """
+            import os, sys
+            m, s = os.openpty()
+            os.set_inheritable(m, True)
+            os.dup2(s, 2)
+            os.execve(sys.argv[2], sys.argv[2:], dict(os.environ, DYLD_FALLBACK_LIBRARY_PATH=sys.argv[1]))
+            """
+        r = play("expect piped\n", [python, "-I", "-c", other_stderr, split(dyld, '=', limit=2)[2], c.exec...], c.env)
+        @test (r.status, r.error) == ("0", "-")
+        # but not with stderr on /dev/tty, which is the same terminal
+        dev_tty = replace(other_stderr, "m, s = os.openpty()" => "s = os.open('/dev/tty', os.O_RDWR)",
+                          "os.set_inheritable(m, True)\n" => "")
+        r = play("expect tty\n", [python, "-I", "-c", dev_tty, split(dyld, '=', limit=2)[2], c.exec...], c.env)
+        @test (r.status, r.error) == ("0", "-")
+
         # A signal for the helper ends the command, and the terminal is as it was
         r = on_terminal("expect ready\nsignal $(Int(Base.SIGTERM))\n", `/bin/sh -c 'echo ready; sleep 100'`)
         @test (r.status, r.restored) == ("-$(Int(Base.SIGTERM))", true)

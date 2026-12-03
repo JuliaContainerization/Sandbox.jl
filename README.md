@@ -127,7 +127,7 @@ ends, so does the VM.  What differs from Linux:
   than on Linux.
 * A persist directory holds a disk image (see [Persistence](#persistence)).
 * Only the standard streams reach the command, not other file descriptors.  When all
-  three are a terminal, as with ``run(config, `/bin/bash -l`)`` from one, the command gets
+  three are the same terminal, as with ``run(config, `/bin/bash -l`)`` from one, the command gets
   a terminal of the same size in the VM, as with `docker run -t`, and keys such as Ctrl-C
   go to the command rather than to Julia.  Otherwise they are pipes.
 * A bind of a host device node or socket is an error.  The defaults, such as `/dev/null`,

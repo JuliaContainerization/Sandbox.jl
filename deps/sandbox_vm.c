@@ -5,7 +5,7 @@
 // with its exit code, or killed by the same signal.  If the VM ends without a status,
 // it exits with 125.
 //
-// When its standard streams are all a terminal, the command gets a terminal in the VM, as
+// When its standard streams are all one terminal, the command gets a terminal in the VM, as
 // with `docker run -t`, and ours is raw while the command runs, so that what the user
 // types, Ctrl-C and Ctrl-Z included, goes to the command as it is.
 //
@@ -504,8 +504,21 @@ static void *map_file(const char *dir, const char *name, size_t *len) {
 
 #define CHECK(call) do { int r_ = (call); if (r_ < 0) die("%s: %s", #call, strerror(-r_)); } while (0)
 
+// Whether our standard streams are all one terminal, which the command's are then too:
+// the same device, or our controlling terminal, which /dev/tty is a device of its own for.
+static bool on_terminal(void) {
+  struct stat st[3];
+  bool controlling = true;
+  for (int fd = 0; fd < 3; fd++) {
+    if (!isatty(fd) || fstat(fd, &st[fd]))
+      return false;
+    controlling = controlling && tcgetpgrp(fd) >= 0;
+  }
+  return controlling || (st[0].st_rdev == st[1].st_rdev && st[0].st_rdev == st[2].st_rdev);
+}
+
 int main(int argc, char **argv) {
-  tty = isatty(0) && isatty(1) && isatty(2);
+  tty = on_terminal();
   // Signals wait in a pipe until the guest can take them, or end the run before that.
   if (pipe(signal_pipe) || pipe(done_pipe))
     die("pipe: %s", strerror(errno));
