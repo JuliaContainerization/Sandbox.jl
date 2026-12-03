@@ -557,7 +557,9 @@ int main(int argc, char **argv) {
   int max_cpus = krun_get_max_vcpus();
   if (max_cpus > 0 && cpus > max_cpus)
     cpus = max_cpus;
-  krun_set_log_level(verbose ? 2 : 0);
+  // Errors only: its warnings (e.g. about unlinking a symlink on a share) are noise in the
+  // command's stderr
+  krun_set_log_level(verbose ? KRUN_LOG_LEVEL_ERROR : KRUN_LOG_LEVEL_OFF);
   CHECK(krun_set_vm_config(ctx, cpus, memsize ? memsize / 4 * 3 >> 20 : 2048));
 
   // The root is virtual: the init, the launcher and mke2fs, and mount points.

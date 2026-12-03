@@ -281,6 +281,12 @@ end
         @test isempty(readdir(dir))
         rm(dir)
     end
+    # A sandboxed CI job names where they go
+    mktempdir() do parent
+        dir = withenv(Sandbox.scratch_persist_dir, "SANDBOX_PERSISTENCE_DIR" => joinpath(parent, "p"))
+        @test dirname(dir) == joinpath(parent, "p")
+        @test isdir(dir)
+    end
 
     # What overlayfs and the sandbox leave behind can be removed, and nothing is
     # changed through symlinks

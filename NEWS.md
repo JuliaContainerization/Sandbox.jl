@@ -118,4 +118,4 @@ println(io, "exec /usr/bin/env ", Base.shell_escape(c.env...), " ",
 ```
 
 Inside an agent's job, its `persist` directory goes in `/persist`
-(`SANDBOX_PERSISTENCE_DIR`): `persist=mktempdir(ENV["SANDBOX_PERSISTENCE_DIR"])`.
+(`SANDBOX_PERSISTENCE_DIR`), which `Sandbox.scratch_persist_dir()` honours.
