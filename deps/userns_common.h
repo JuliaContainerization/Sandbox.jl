@@ -87,6 +87,8 @@ void fd_path(char *buf, int fd);
 int open_root(const char *root_dir);
 int open_in_root(int root_fd, const char *path, mode_t create);
 int open_in_root_or_die(int root_fd, const char *path, mode_t create);
+extern sigset_t original_sigmask;
+void block_forwarded_signals();
 void setup_signal_forwarding();
 
 /* User namespaces */
