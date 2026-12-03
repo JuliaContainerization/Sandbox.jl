@@ -26,6 +26,9 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <linux/vm_sockets.h>  // after sys/socket.h, which it needs
+#ifndef AF_VSOCK
+#define AF_VSOCK 40  // missing from the headers of glibc before 2.18
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
