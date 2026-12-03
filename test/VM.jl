@@ -16,32 +16,38 @@ function sandbox_run_in(config, cmd; stdin=devnull)
 end
 helper_dirs() = filter(startswith("sandbox_vm."), readdir(tempdir()))
 
-# Starts `script`, waits until it prints "ready", sends `sig`, and returns the process.
-function signal_when_ready(script, sig; kwargs...)
+# Starts `script`, waits until it prints "ready", sends `sig`, and returns the process and
+# what it printed after.  A run that takes over `timeout` seconds is killed.
+function signal_when_ready(script, sig; timeout=30, kwargs...)
     p = open(command(vm_config(; kwargs...), `/bin/sh -c $(script)`), "r")
-    while !eof(p) && readline(p) != "ready" end
-    @test process_running(p)
-    kill(p, sig)
-    wait(p)
-    return p
+    timer = Timer(_ -> kill(p, Base.SIGKILL), timeout)
+    try
+        while !eof(p) && readline(p) != "ready" end
+        @test process_running(p)
+        kill(p, sig)
+        output = read(p, String)
+        wait(p)
+        return p, output
+    finally
+        close(timer)
+        process_running(p) && kill(p, Base.SIGKILL)
+        wait(p)
+    end
 end
 
 @testset "VM" begin
     leftovers = helper_dirs()
 
     @testset "status and signals" begin
-        p = signal_when_ready("trap 'exit 0' TERM; echo ready; sleep 100 & wait", Base.SIGTERM)
+        p, _ = signal_when_ready("trap 'exit 0' TERM; echo ready; sleep 100 & wait", Base.SIGTERM)
         @test (p.exitcode, p.termsignal) == (0, 0)
-        p = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGTERM)
+        p, _ = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGTERM)
         @test p.termsignal == Base.SIGTERM
-        p = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGINT)
+        p, _ = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGINT)
         @test p.termsignal == Base.SIGINT
         # A signal the command handles doesn't cut its output short
-        p = open(command(vm_config(), `/bin/sh -c "trap 'seq 1 20000; exit 0' USR1; echo ready; sleep 100 & wait"`), "r")
-        @test readline(p) == "ready"
-        kill(p, 30)  # SIGUSR1 on macOS
-        @test read(p, String) == join(1:20000, '\n') * '\n'
-        wait(p)
+        p, out = signal_when_ready("trap 'seq 1 20000; exit 0' USR1; echo ready; sleep 100 & wait", 30)  # SIGUSR1 on macOS
+        @test out == join(1:20000, '\n') * '\n'
         @test (p.exitcode, p.termsignal) == (0, 0)
         p = vm_run(`/bin/sh -c 'exit 143'`)[1]
         @test (p.exitcode, p.termsignal) == (143, 0)
@@ -204,6 +210,7 @@ end
         @test readline(p) == "y"
         close(p)
         @test timedwait(() -> !process_running(p), 10) == :ok
+        @test p.termsignal == Base.SIGPIPE
         # Output that nobody reads doesn't keep a signal from ending the command
         p = open(command(vm_config(), `/usr/bin/yes`), "r")
         sleep(1)
