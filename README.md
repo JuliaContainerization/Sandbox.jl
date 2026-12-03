@@ -127,10 +127,9 @@ ends, so does the VM.  What differs from Linux:
   than on Linux.
 * A persist directory holds a disk image (see [Persistence](#persistence)).
 * Only the standard streams reach the command, not other file descriptors.  When all
-  three are a terminal, as with ``run(config, `/bin/bash -l`)`` from one, and Julia is in
-  its foreground, the command gets a terminal of the same size in the VM, for all three,
-  with job control, and keys such as Ctrl-C go to the command rather than to Julia.
-  Otherwise they are pipes, and while another sandbox has the terminal, stdin is empty.
+  three are a terminal, as with ``run(config, `/bin/bash -l`)`` from one, the command gets
+  a terminal of the same size in the VM, as with `docker run -t`, and keys such as Ctrl-C
+  go to the command rather than to Julia.  Otherwise they are pipes.
 * A bind of a host device node or socket is an error.  The defaults, such as `/dev/null`,
   are the VM's.
 * The network is macOS's: connections from the sandbox are made by macOS, as the user.

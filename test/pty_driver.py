@@ -8,16 +8,12 @@
 #   send TEXT        type TEXT, with escapes such as \r and \x03
 #   resize ROWS COLS change the terminal's size
 #   sleep SECONDS
-#   stop             stop the command with SIGTSTP, note whether the terminal is back in
-#                    the mode it had, continue it, and note whether it is raw again
 #   signal N         send signal N to the command
-#   killpg N         send signal N to the command's process group, as a shell does to a job
 #
 #   python3 pty_driver.py SCRIPT COMMAND...
 #
 # Prints `status=` the command's exit code (or minus the signal that killed it),
-# `restored=` whether it left the terminal in the mode it had, `stopped=` whether that was
-# so while it was stopped and the terminal raw again after, `error=` the first step that
+# `restored=` whether it left the terminal in the mode it had, `error=` the first step that
 # failed, then a line `---` and the output.
 import codecs, fcntl, os, re, select, signal, struct, sys, termios, time
 
@@ -77,16 +73,7 @@ def drain():
     while pump(0):
         pass
 
-# Waits until `done()`, for up to `timeout` seconds
-def wait_for(done, timeout=TIMEOUT):
-    deadline = time.time() + timeout
-    while not done():
-        if time.time() > deadline:
-            return False
-        pump(0.05)
-    return True
-
-status, stopped, error, pos = None, "-", "-", 0
+status, error, pos = None, "-", 0
 def reap(flags=os.WNOHANG):
     global status
     if status is None:
@@ -118,19 +105,8 @@ for kind, arg in steps:
         end = time.time() + float(arg)
         while time.time() < end:
             pump(0.05)
-    elif kind == "stop":
-        os.kill(pid, signal.SIGTSTP)
-        st = [0]
-        def is_stopped():
-            p, st[0] = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
-            return p != 0 and os.WIFSTOPPED(st[0])
-        cooked = wait_for(is_stopped) and mode(slave) == before
-        os.kill(pid, signal.SIGCONT)
-        stopped = int(cooked and wait_for(lambda: not mode(slave)[3] & termios.ICANON, 10))
     elif kind == "signal":
         os.kill(pid, int(arg))
-    elif kind == "killpg":
-        os.killpg(pid, int(arg))
     if error != "-":
         break
 
@@ -144,8 +120,7 @@ if status is None:
     reap(0)
     error = "timeout" if error == "-" else error
 drain()
-# A helper that was killed leaves restoring the terminal to another process
-restored = int(wait_for(lambda: mode(slave) == before, 5))
-sys.stdout.write(f"status={status} restored={restored} stopped={stopped} error={error}\n---\n")
+restored = int(mode(slave) == before)
+sys.stdout.write(f"status={status} restored={restored} error={error}\n---\n")
 sys.stdout.flush()
 sys.stdout.buffer.write(output)

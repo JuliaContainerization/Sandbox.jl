@@ -226,8 +226,8 @@ end
                 close(io)
                 out = read(`$(python) -I $(joinpath(@__DIR__, "pty_driver.py")) $(path) $(argv)`, String)
                 header, output = split(out, "\n---\n"; limit=2)
-                m = match(r"^status=(\S+) restored=(\S) stopped=(\S) error=(.*)$", header)
-                return (; status=m[1], restored=m[2] == "1", stopped=m[3], error=m[4], output)
+                m = match(r"^status=(\S+) restored=(\S) error=(.*)$", header)
+                return (; status=m[1], restored=m[2] == "1", error=m[3], output)
             end
         end
 
@@ -245,9 +245,8 @@ end
         @test (r.status, r.restored, r.error) == ("3", true, "-")
         @test occursin("tty0\r\ntty1\r\ntty2\r\n30 90\r\nvia-tty\r\nerr\r\nready\r\nresized\r\n", r.output)
 
-        # Job control: Ctrl-C and Ctrl-Z reach the foreground job, not the shell; stopping
-        # the helper gives the terminal back until it continues.  (The quotes keep the
-        # echo of what is typed from matching what the command prints.)
+        # Job control: Ctrl-C and Ctrl-Z reach the foreground job, not the shell.  (The
+        # quotes keep the echo of what is typed from matching what the command prints.)
         r = on_terminal(raw"""
             expect PROMPT>
             send set -o | grep monitor\r
@@ -267,29 +266,24 @@ end
             expect PROMPT>
             send kill -9 %1\r
             expect PROMPT>
-            stop
             send echo ba""ck\r
             expect back
             expect PROMPT>
             send exit 7\r
             """, `/bin/bash --norc -i`)
-        @test (r.status, r.restored, r.stopped, r.error) == ("7", true, "1", "-")
+        @test (r.status, r.restored, r.error) == ("7", true, "-")
 
         # Output, more than the VM's window, is intact but for the terminal's line endings
         r = on_terminal("", `/usr/bin/seq 1 100000`)
         @test (r.status, r.restored) == ("0", true)
         @test r.output == join(1:100000, "\r\n") * "\r\n"
 
-        # A signal for the helper ends the command, and the terminal is as it was, even
-        # when the helper, or its whole job, is killed
-        for (step, sig) in (("signal", Base.SIGTERM), ("signal", Base.SIGKILL), ("killpg", Base.SIGKILL))
-            r = on_terminal("expect ready\n$(step) $(Int(sig))\n", `/bin/sh -c 'echo ready; sleep 100'`)
-            @test (r.status, r.restored) == ("-$(Int(sig))", true)
-        end
+        # A signal for the helper ends the command, and the terminal is as it was
+        r = on_terminal("expect ready\nsignal $(Int(Base.SIGTERM))\n", `/bin/sh -c 'echo ready; sleep 100'`)
+        @test (r.status, r.restored) == ("-$(Int(Base.SIGTERM))", true)
 
         # As `run` from a Julia on a terminal does it.  With stdout or stderr elsewhere,
-        # the standard streams are pipes, as without a terminal.  So they are for a second
-        # sandbox while another has the terminal, which has its input too.
+        # the standard streams are pipes, as without a terminal.
         code = """
             using Sandbox
             config = SandboxConfig(; rootfs=Sandbox.debian_rootfs(),
@@ -297,16 +291,6 @@ end
             check = Sandbox.command(config, `/bin/sh -c 'test -t 0 && echo tty || echo piped'`)
             print(read(check, String))
             run(pipeline(check; stderr=IOBuffer()))
-            mktempdir() do dir
-                shared = SandboxConfig(; rootfs=Sandbox.debian_rootfs(), mounts=["/w" => Bind(dir; writable=true)],
-                                       env=Dict("PATH" => "$(default_path)"))
-                script = "test -t 0 && echo first-tty; touch /w/started; sleep 100"
-                first = run(pipeline(Sandbox.command(shared, `/bin/sh -c \$(script)`); stdin, stdout, stderr); wait=false)
-                timedwait(() -> isfile(joinpath(dir, "started")), 60)
-                run(Sandbox.command(config, `/bin/sh -c 'test -t 0 || echo piped; cat; echo no-input'`))
-                kill(first)
-                wait(first)
-            end
             p = run(ignorestatus(Sandbox.command(config, `/bin/bash --norc -i`)))
             println("julia: ", p.exitcode)
             # libkrun's console, on the terminal, leaves it and our stderr as they were
@@ -321,9 +305,6 @@ end
         r = play(raw"""
             expect piped
             expect piped
-            expect first-tty
-            expect piped
-            expect no-input
             expect PROMPT>
             send sh -c 'echo run""ning; exec sleep 100'\r
             expect running
