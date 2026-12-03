@@ -291,27 +291,40 @@ static bool terminal_signal(int sig) {
 // How long the VM may take to boot and connect.
 #define BOOT_TIMEOUT 60
 
-static int accept_stream(char *kind, time_t deadline) {
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// Waits until `fd` is readable, while the VM boots.  The command hasn't started, so a
+// signal ends the run here.
+static void boot_wait(int fd, double deadline) {
   for (;;) {
-    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {listener, POLLIN, 0}};
-    time_t left = deadline - time(NULL);
+    struct pollfd p[2] = {{signal_pipe[0], POLLIN, 0}, {fd, POLLIN, 0}};
+    double left = deadline - now();
     if (left <= 0)
       die("the VM didn't start within %d seconds", BOOT_TIMEOUT);
-    if (poll(p, 2, left * 1000) <= 0)
+    if (poll(p, 2, (int)(left * 1000) + 1) <= 0)
       continue;
-    if (p[0].revents) {
-      // The command hasn't started: end the run here.
-      unsigned char sig;
-      if (read(signal_pipe[0], &sig, 1) == 1)
-        die_by(sig);
-    }
-    if (p[1].revents) {
-      int conn = accept(listener, NULL, NULL);
-      if (conn < 0)
-        continue;
-      if (read_all(conn, kind, 1)) { close(conn); continue; }
+    unsigned char sig;
+    if (p[0].revents && read(signal_pipe[0], &sig, 1) == 1)
+      die_by(sig);
+    if (p[1].revents)
+      return;
+  }
+}
+
+static int accept_stream(char *kind, double deadline) {
+  for (;;) {
+    boot_wait(listener, deadline);
+    int conn = accept(listener, NULL, NULL);
+    if (conn < 0)
+      continue;
+    boot_wait(conn, deadline);
+    if (read(conn, kind, 1) == 1)
       return conn;
-    }
+    close(conn);
   }
 }
 
@@ -319,7 +332,7 @@ static void *control(void *arg) {
   (void)arg;
   int conns[4] = {-1, -1, -1, -1};
   const char kinds[4] = {VM_STREAM_CONTROL, VM_STREAM_STDIN, VM_STREAM_STDOUT, VM_STREAM_STDERR};
-  time_t deadline = time(NULL) + BOOT_TIMEOUT;
+  double deadline = now() + BOOT_TIMEOUT;
   for (int got = 0; got < 4;) {
     char kind;
     int conn = accept_stream(&kind, deadline);
