@@ -17,14 +17,16 @@ end
 helper_dirs() = filter(startswith("sandbox_vm."), readdir(tempdir()))
 
 # Starts `script`, waits until it prints "ready", sends `sig`, and returns the process and
-# what it printed after.  A run that takes over `timeout` seconds is killed.
-function signal_when_ready(script, sig; timeout=30, kwargs...)
+# what it printed after, which it reads after `delay` seconds.  A run that takes over
+# `timeout` seconds is killed.
+function signal_when_ready(script, sig; timeout=30, delay=0, kwargs...)
     p = open(command(vm_config(; kwargs...), `/bin/sh -c $(script)`), "r")
     timer = Timer(_ -> kill(p, Base.SIGKILL), timeout)
     try
         while !eof(p) && readline(p) != "ready" end
         @test process_running(p)
         kill(p, sig)
+        sleep(delay)
         output = read(p, String)
         wait(p)
         return p, output
@@ -45,6 +47,11 @@ end
         @test p.termsignal == Base.SIGTERM
         p, _ = signal_when_ready("echo ready; sleep 100 & wait", Base.SIGINT)
         @test p.termsignal == Base.SIGINT
+        # What a command that a signal ends writes last is there, even if it takes a moment
+        # to be read: more than our pipe holds, but not more than the VM's
+        p, out = signal_when_ready("trap 'seq 1 20000; trap - TERM; kill -TERM \$\$' TERM; echo ready; sleep 100 & wait",
+                                   Base.SIGTERM; delay=0.3)
+        @test (p.termsignal, out) == (Base.SIGTERM, join(1:20000, '\n') * '\n')
         # A signal the command handles doesn't cut its output short
         p, out = signal_when_ready("trap 'seq 1 20000; exit 0' USR1; echo ready; sleep 100 & wait", 30)  # SIGUSR1 on macOS
         @test out == join(1:20000, '\n') * '\n'

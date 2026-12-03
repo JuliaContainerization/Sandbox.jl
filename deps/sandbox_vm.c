@@ -402,11 +402,17 @@ static void *control(void *arg) {
       }
       // All output first, then the status.  But a command killed by a signal we passed
       // on was cancelled: as on Linux, it ends without waiting for its output to be read,
-      // and so does one whose output is still unread when another signal comes.
+      // which gets a second to go through, as what the command wrote last may say why it
+      // ended.  Another signal ends the wait at once.
+      bool cancelled = sig && forwarded_signals[sig];
+      double deadline = now() + 1;
       int ended = 0;
-      while (!(sig && forwarded_signals[sig]) && ended < 2) {
+      while (ended < 2) {
+        double left = deadline - now();
+        if (cancelled && left <= 0)
+          break;
         struct pollfd w[2] = {{signal_pipe[0], POLLIN, 0}, {done_pipe[0], POLLIN, 0}};
-        if (poll(w, 2, -1) < 0)
+        if (poll(w, 2, cancelled ? (int)(left * 1000) + 1 : -1) <= 0)
           continue;
         unsigned char s;
         if (w[0].revents && read(signal_pipe[0], &s, 1) == 1 && !terminal_signal(s))
@@ -415,8 +421,12 @@ static void *control(void *arg) {
         if (w[1].revents && read(done_pipe[0], &b, 1) == 1)
           ended++;
       }
-      if (ended == 2 && !(streams[1].complete && streams[2].complete))
-        die("lost some of the command's output");
+      if (ended == 2) {
+        pthread_join(streams[1].thread, NULL);
+        pthread_join(streams[2].thread, NULL);
+        if (!(streams[1].complete && streams[2].complete))
+          die("lost some of the command's output");
+      }
       have_status = true;
       if (sig)
         die_by(sig);
