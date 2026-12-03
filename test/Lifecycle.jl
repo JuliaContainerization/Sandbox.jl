@@ -161,6 +161,22 @@ for mode in modes
             @test lifecycle_run(mode, `/bin/sh -c 'kill -QUIT $$'`).termsignal == Base.SIGQUIT
         end
 
+        # (under sudo, the process we signal is sudo's)
+        mode == :userns && @testset "a signal while starting" begin
+            # The inits of the sandbox's PID namespaces, which the kernel gives no signal
+            # they don't handle, are set up within a few ms of the start
+            cmd = command(sandbox_config(mode), `/bin/sleep 100`)
+            for delay in 0:0.0002:0.005
+                p = run(pipeline(ignorestatus(cmd); stdout=devnull, stderr=devnull); wait=false)
+                Libc.systemsleep(delay)
+                kill(p, Base.SIGTERM)
+                ended = timedwait(() -> !process_running(p), 10) == :ok
+                ended || kill(p, Base.SIGKILL)
+                wait(p)
+                @test ended && p.termsignal == Base.SIGTERM
+            end
+        end
+
         # Under sudo, the launcher would be on a terminal of sudo's
         # (`cc` builds a program for the host, which on macOS doesn't run in the sandbox)
         if mode == :userns && Sys.islinux() &&
