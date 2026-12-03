@@ -15,7 +15,6 @@
 // DIR holds the guest's static `sandbox_init`, `sandbox` (the launcher) and `mke2fs`.  The
 // guest mounts a share at /mnt/TAG; a PATH that is a file is shared through its directory
 // and appears as that file, and a PATH that doesn't exist is left out.
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -468,33 +467,6 @@ static uint8_t open_persist(const char *dir) {
   return VM_PERSIST_NEW;
 }
 
-// Removes the socket directories of helpers that are gone: unlocked, and older than any
-// helper takes to lock its own.
-static void remove_stale_dirs(const char *tmp) {
-  DIR *d = opendir(tmp);
-  if (!d)
-    return;
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (strncmp(e->d_name, "sandbox_vm.", 11) != 0)
-      continue;
-    char dir[PATH_MAX], sock[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s/%s", tmp, e->d_name);
-    struct stat st;
-    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-      continue;
-    if (fstat(fd, &st) == 0 && st.st_uid == getuid() && time(NULL) - st.st_mtime > 60 &&
-        flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      snprintf(sock, sizeof(sock), "%s/vm", dir);
-      unlink(sock);
-      rmdir(dir);
-    }
-    close(fd);
-  }
-  closedir(d);
-}
-
 static void *map_file(const char *dir, const char *name, size_t *len) {
   char path[PATH_MAX];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -614,18 +586,13 @@ int main(int argc, char **argv) {
   for (int k = 0; k < nenv; k++)
     put_string(env[k]);
 
-  // The guest connects to a socket in a directory of our own, which we lock for as long
-  // as we live.  It is gone once the guest has connected, but a helper killed before
-  // that leaves it behind, for a later helper to remove.
+  // The guest connects to a socket in a directory of our own, which is gone once the
+  // guest has connected.  A helper killed before that leaves it behind.
   const char *tmp = getenv("TMPDIR");
   tmp = tmp && *tmp ? tmp : "/tmp";
-  remove_stale_dirs(tmp);
   snprintf(socket_dir, sizeof(socket_dir), "%s/sandbox_vm.XXXXXX", tmp);
   if (!mkdtemp(socket_dir))
     die("can't create a directory in %s: %s", tmp, strerror(errno));
-  int dir_fd = open(socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0 || flock(dir_fd, LOCK_EX))
-    die("can't lock %s: %s", socket_dir, strerror(errno));
   if ((size_t)snprintf(socket_path, sizeof(socket_path), "%s/vm", socket_dir) >= sizeof(socket_path)) {
     socket_path[0] = 0;
     die("the temporary directory %s has too long a path for a socket", socket_dir);
