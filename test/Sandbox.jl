@@ -15,8 +15,8 @@ for mode in modes
             out = read(pipeline(command(config(), `/bin/sh -c "echo 'ignore me'; echo 'pick this up foo'"`),
                                 command(config(), `/bin/grep foo`)), String)
             @test out == "pick this up foo\n"
-            # Other fds than the standard ones (which sudo closes)
-            if mode == :userns
+            # Other fds than the standard ones (which sudo closes, and which don't reach a VM)
+            if mode == :userns && Sys.islinux()
                 buf = IOBuffer()
                 @test success(Base.CmdRedirect(command(config(), `/bin/sh -c "echo hello >&3"`), buf, 3))
                 @test String(take!(buf)) == "hello\n"
@@ -63,7 +63,15 @@ for mode in modes
             end
         end
 
-        @testset "devices" begin
+        Sys.isapple() && @testset "devices" begin
+            # The VM has devices of its own, but can't reach the host's
+            p, out, err = sandbox_run(config(; mounts=["/null" => Bind("/dev/null"; writable=true, devices=true)]),
+                                      `/bin/true`)
+            @test p.exitcode == 125
+            @test occursin("only directories and regular files can be shared", err)
+            @test success(run(config(), `/bin/sh -c "echo > /dev/null"`))
+        end
+        Sys.islinux() && @testset "devices" begin
             # Device nodes only work in binds that ask for them, such as the default ones
             p, out, err = sandbox_run(config(; mounts=["/null" => Bind("/dev/null"; writable=true)]),
                                       `/bin/sh -c "echo > /null"`)
@@ -223,21 +231,27 @@ for mode in modes
             @test run(config(), ignorestatus(`/bin/sh -c "kill -s TERM \$\$"`)).termsignal == Base.SIGTERM
 
             # Signals for the launcher reach the command
-            out = IOBuffer()
             script = """
                 trap "echo received SIGINT" INT
                 trap "echo received SIGTERM ; trap - TERM; kill -s TERM \$\$" TERM
                 echo ready
                 sleep 2 & wait; sleep 2 & wait
                 """
-            p = run(pipeline(command(config(), ignorestatus(`/bin/sh -c $(script)`)); stdout=out); wait=false)
-            while !occursin("ready", String(copy(out.data[1:out.size]))); sleep(0.01); end
-            kill(p, Base.SIGINT)
-            sleep(0.1)
-            kill(p, Base.SIGTERM)
-            wait(p)
-            @test p.termsignal == Base.SIGTERM
-            @test String(take!(out)) == "ready\nreceived SIGINT\nreceived SIGTERM\n"
+            p = open(command(config(), ignorestatus(`/bin/sh -c $(script)`)), "r")
+            timer = Timer(_ -> kill(p, Base.SIGKILL), 30)
+            try
+                @test readline(p) == "ready"
+                kill(p, Base.SIGINT)
+                @test readline(p) == "received SIGINT"
+                kill(p, Base.SIGTERM)
+                @test read(p, String) == "received SIGTERM\n"
+                wait(p)
+                @test p.termsignal == Base.SIGTERM
+            finally
+                close(timer)
+                process_running(p) && kill(p, Base.SIGKILL)
+                wait(p)
+            end
         end
 
         @testset "Internet access" begin

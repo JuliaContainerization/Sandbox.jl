@@ -2,19 +2,21 @@
 
 ## 3.0
 
-Sandbox.jl 3 is for Linux hosts with user namespaces.  A `SandboxConfig` describes the
-sandbox, and `Sandbox.command(config, cmd)` returns the `Cmd` that runs `cmd` in it: there
-are no executors anymore, and running, redirecting and waiting are Base's.
+`Sandbox.command(config, cmd)` returns a Julia `Cmd`. Use Base to run it, redirect
+streams and wait for it. The caller owns any persistent state.
 
-The launcher's command line changed, so Sandbox.jl 3 requires the exact UserNSSandbox_jll
-built from it.  Inner sandboxes of Sandbox.jl 2, with their own launcher, still work in a
-Sandbox.jl 3 sandbox.
+Linux hosts need user namespaces. Apple silicon Macs running macOS 14 or later use
+the same Linux launcher in a VM (#179). This adds stacked and read-only overlays,
+`tmpfs_size` and persistent filesystems on macOS. See [macOS](README.md#macos)
+for filesystem and terminal behavior.
 
-The Docker executor, which 2.x used where user namespaces were unavailable, is gone.  It
-never worked on Windows (#145).  On macOS it baked overlays into an image, but didn't
-support read-only overlays, the tmpfs size or overlays of several directories, and
-persisted by committing the container.  On macOS or Windows, run Sandbox.jl in a Linux VM
-or in WSL2 (#178, #179).
+Removing the Docker executor drops support for Intel Macs and Linux hosts without
+user namespaces. The VM on Apple silicon only runs aarch64 Linux executables.
+On Windows, run Sandbox.jl in WSL2 (#178). BinaryBuilder.jl still uses its own Docker
+runner on macOS.
+
+The launcher CLI changed. Use the exact UserNSSandbox_jll version in Project.toml.
+Sandbox.jl 2 can still run inside a v3 sandbox with its own launcher.
 
 ### Upgrading
 

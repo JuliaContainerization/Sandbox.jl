@@ -3,8 +3,7 @@
                   hostname=nothing, persist=nothing, tmpfs_size=nothing, mode=:userns,
                   multiarch=Platform[], verbose=false)
 
-What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command into a
-`Cmd` that runs the command in it.
+Describe a sandbox for [`Sandbox.command`](@ref).
 
 - `rootfs`: the host directory that is the sandbox's `/`.  The sandbox sees an overlay
   of it: its changes go to `persist`, not to `rootfs`.
@@ -28,10 +27,11 @@ What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command int
 - `tmpfs_size`: the size of that tmpfs, `"1G"` by default.
 - `mode`: `:userns` sets up the sandbox in a user namespace, without privileges.  `:sudo`
   sets it up as root, through `sudo`, for kernels that don't allow an overlay in a user
-  namespace; the command still runs as the calling user.
-- `multiarch`: platforms whose executables the sandbox should be able to run, through
-  QEMU.  [`Sandbox.register_multiarch`](@ref) registers what that needs with the kernel
-  (`run` does so itself).
+  namespace; the command still runs as the calling user.  On macOS, where the sandbox
+  runs in a VM, only `:userns`.
+- `multiarch`: Linux platforms to support through QEMU. Call
+  [`Sandbox.register_multiarch`](@ref) before using `Sandbox.command`. The `run`
+  method handles registration automatically. macOS supports only aarch64.
 - `verbose`: have the launcher tell what it sets up.
 
 `rootfs`, `persist` and the sources of binds and overlays are paths on the host, in its
@@ -157,8 +157,9 @@ function command(config::SandboxConfig, cmd::Cmd)
     if hasfield(Cmd, :uid) && (cmd.uid !== nothing || cmd.gid !== nothing)
         throw(ArgumentError("set uid and gid on SandboxConfig"))
     end
+    Sys.isapple() && return vm_command(config, cmd)
     UserNSSandbox_jll.is_available() ||
-        error("Sandbox.jl needs a Linux host; on macOS or Windows, run it in a Linux VM or in WSL2")
+        error("Sandbox.jl needs a Linux or macOS host; on Windows, run it in WSL2")
     args, env = launcher_invocation(config, cmd)
     pushfirst!(args, UserNSSandbox_jll.sandbox_path)
     if config.mode == :sudo
@@ -180,6 +181,8 @@ sandbox.  Shorthand for `run(Sandbox.command(config, cmd); wait)` after
 [`Sandbox.register_multiarch(config)`](@ref Sandbox.register_multiarch).
 """
 function Base.run(config::SandboxConfig, cmd::Cmd; wait::Bool=true)
+    # the command first, which rejects what the host can't run (on macOS, other architectures)
+    sandboxed = command(config, cmd)
     register_multiarch(config)
-    return run(command(config, cmd); wait)
+    return run(sandboxed; wait)
 end

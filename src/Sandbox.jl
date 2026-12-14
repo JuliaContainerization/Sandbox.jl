@@ -1,6 +1,6 @@
 module Sandbox
 
-using Base.BinaryPlatforms, LazyArtifacts, Scratch, UserNSSandbox_jll
+using Base.BinaryPlatforms, LazyArtifacts, Scratch, UserNSSandbox_jll, SandboxVM_jll
 
 export SandboxConfig, Bind, Overlay, Tmpfs, Symlink
 
@@ -9,6 +9,7 @@ include("binfmt_misc.jl")
 include("mounts.jl")
 include("SandboxConfig.jl")
 include("persist.jl")
+include("macos.jl")
 
 """
     Sandbox.debian_rootfs(; platform=HostPlatform())

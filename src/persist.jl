@@ -1,12 +1,9 @@
 """
     Sandbox.scratch_persist_dir() -> String
 
-A new directory to use as a `persist` directory: in the directory that
-`ENV["SANDBOX_PERSISTENCE_DIR"]` names if it is set, as it is on CI agents that run their
-jobs in a sandbox, and in Sandbox.jl's scratch space otherwise.  It is the caller's: nothing
-removes it automatically (see [`Sandbox.remove_persist`](@ref)).  The scratch space is in
-the Julia depot, which can be on a filesystem that can't hold the changes of an overlay
-(see [`Sandbox.probe_persist`](@ref)).
+Create a directory under `ENV["SANDBOX_PERSISTENCE_DIR"]` if set, or in Sandbox.jl's
+scratch space. Call [`Sandbox.remove_persist`](@ref) when done. To check whether the
+filesystem supports overlays, see [`Sandbox.probe_persist`](@ref).
 """
 function scratch_persist_dir()
     parent = get(ENV, "SANDBOX_PERSISTENCE_DIR", nothing)
@@ -57,11 +54,11 @@ end
 """
     Sandbox.remove_persist(dir; mode=:userns)
 
-Removes the persist directory `dir`, which no sandbox may be using.  What a sandbox keeps
-in it is specific to the platform.  On Linux, overlayfs leaves directories in it that
-can't be read (mode 000), so this gives everything in it to the user to remove, including the files that hard links in it share with others (which only
-the host can put there).  In `:sudo` mode, its directories belong to root, so this uses
-`sudo` then.
+Recursively remove a dedicated persist directory after all users have exited.
+On Linux, overlayfs leaves unreadable directories behind. In `:userns` mode this
+restores owner permissions throughout the tree, including on any hard-linked files.
+In `:sudo` mode it runs `rm` through sudo. On macOS it removes the VM's disk image
+and its directory.
 """
 function remove_persist(dir::AbstractString; mode::Symbol=:userns)
     mode in (:userns, :sudo) || throw(ArgumentError("mode must be :userns or :sudo, not $(repr(mode))"))
@@ -79,7 +76,10 @@ function remove_persist(dir::AbstractString; mode::Symbol=:userns)
         parent = dirname(parent)
     end
     dir = path
-    if mode == :sudo
+    if Sys.isapple()
+        # a disk image of the VM, which belongs to the user
+        rm(dir; recursive=true)
+    elseif mode == :sudo
         run(`sudo rm -rf -- $(dir)`)
     else
         run(`chmod -R u+rwX -- $(dir)`)

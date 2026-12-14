@@ -1,8 +1,9 @@
 # Sandbox.jl
 
 [`Sandbox.jl`](https://github.com/JuliaContainerization/Sandbox.jl) runs commands in a
-root filesystem of your choice, with the host paths you choose mounted in it, on Linux,
-with user namespaces.  See the README for an introduction.
+root filesystem of your choice, with the host paths you choose mounted in it: on Linux,
+with user namespaces, and on macOS, in a Linux VM.  See the README for an introduction,
+and for what differs on macOS.
 
 Paths on the host, such as a config's `rootfs` and `persist` and the sources of binds and
 overlays, are in the host's syntax.  Paths in the sandbox, such as mount destinations, the
