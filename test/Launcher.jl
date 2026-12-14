@@ -1,12 +1,6 @@
 using Test, Sandbox
 
-# The launcher's command line, as other callers than Sandbox.jl's own may use it.  Only
-# against a binary built from this checkout, in each mode the host supports.
-launcher_modes = Symbol[]
-if should_build_local_sandbox && UserNSSandbox_jll.is_available()
-    Sandbox.getuid() != 0 && push!(launcher_modes, :userns)
-    Sys.which("sudo") !== nothing && success(`sudo -k -n true`) && push!(launcher_modes, :sudo)
-end
+# Exercise the launcher CLI in the same modes as the Julia API.
 
 function launcher_cmd(mode, args; env=String[])
     exe = UserNSSandbox_jll.sandbox_path
@@ -27,7 +21,7 @@ function launch(mode, ops, script="true"; options=``, env=String[])
     return p.exitcode, String(take!(out)), String(take!(err))
 end
 
-for mode in launcher_modes
+for mode in modes
     @testset "launcher operations ($(mode))" begin
         @testset "malformed requests" begin
             rootfs = Sandbox.debian_rootfs()
@@ -124,7 +118,7 @@ for mode in launcher_modes
             end
             # Including the mounts below the bind (mounting them on the host takes root),
             # also without mount_setattr(2), as before Linux 5.12
-            if :sudo in launcher_modes
+            if :sudo in modes
                 mktempdir() do dir
                     sub = mkdir(joinpath(dir, "sub"))
                     run(`sudo -n mount -t tmpfs none $(sub)`)
