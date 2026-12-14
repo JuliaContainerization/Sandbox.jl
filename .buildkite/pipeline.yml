@@ -1,0 +1,20 @@
+steps:
+  - label: ":linux: Nested sandbox"
+    agents:
+      queue: "test"
+      os: "linux"
+      arch: "x86_64"
+      sandbox_capable: "true"
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1"
+    # The agent runs us in a sandbox. Its root overlay cannot itself hold
+    # another sandbox's changes, so use the directory the agent provides.
+    command: |
+      julia --project -e '
+          using Pkg
+          Pkg.instantiate()
+          using Sandbox
+          @assert Sandbox.probe_persist(ENV["SANDBOX_PERSISTENCE_DIR"]; verbose=true)
+      '
+    timeout_in_minutes: 10
