@@ -1,14 +1,18 @@
-# Which launcher to test: `SANDBOX_BUILD_LOCAL_SANDBOX=true` builds it from `deps/`, `false`
-# (the default) uses UserNSSandbox_jll's, and `auto` builds it only if `deps/` changed after
-# that JLL was built, as there is no JLL for such a change before it is merged.
+# Which launcher (on macOS, which helper) to test: `SANDBOX_BUILD_LOCAL_SANDBOX=true` builds
+# it from `deps/`, `false` (the default) uses UserNSSandbox_jll's (SandboxVM_jll's), and
+# `auto` builds it only if its sources changed after that JLL was built, as there is no JLL
+# for such a change before it is merged.
 REPO_ROOT = dirname(@__DIR__)
 launcher_source = lowercase(get(ENV, "SANDBOX_BUILD_LOCAL_SANDBOX", "false"))
 should_build_local_sandbox = if launcher_source == "auto"
     using Pkg
     include(joinpath(REPO_ROOT, "deps", "build_ci.jl"))
-    jll_version = only(d.version for d in values(Pkg.dependencies()) if d.name == "UserNSSandbox_jll")
-    if launcher_changed_since(jll_version)
-        msg = "The launcher changed after UserNSSandbox_jll $(jll_version) was built, so it is built from source. Releasing needs a new JLL."
+    # on macOS, the local build is the helper's; what runs in its VM remains the JLL's
+    jll_name, sources = Sys.isapple() ? ("SandboxVM", HELPER_SOURCES) :
+                                        ("UserNSSandbox", LAUNCHER_SOURCES)
+    jll_version = only(d.version for d in values(Pkg.dependencies()) if d.name == "$(jll_name)_jll")
+    if sources_changed_since(jll_name, jll_version, sources)
+        msg = "What $(jll_name)_jll builds changed after $(jll_version) was built, so it is built from source. Releasing needs a new JLL."
         # a release must use the launcher its JLL ships
         startswith(get(ENV, "GITHUB_REF", ""), "refs/tags/") && error(msg)
         haskey(ENV, "GITHUB_ACTIONS") && println("::warning ::", msg)
@@ -37,11 +41,19 @@ using Test, Sandbox, Scratch
 
 # Ensure that the sandbox is coming from where we expect.
 UserNSSandbox_jll = Sandbox.UserNSSandbox_jll
-@info("Testing with launcher", UserNSSandbox_jll.sandbox_path)
-if should_build_local_sandbox
-    @test startswith(UserNSSandbox_jll.sandbox_path, Scratch.scratch_dir())
+if Sys.islinux()
+    @info("Testing with launcher", UserNSSandbox_jll.sandbox_path)
+    if should_build_local_sandbox
+        @test startswith(UserNSSandbox_jll.sandbox_path, Scratch.scratch_dir())
+    else
+        @test any(startswith(UserNSSandbox_jll.sandbox_path, joinpath(d, "artifacts")) for d in DEPOT_PATH)
+    end
 else
-    @test any(startswith(UserNSSandbox_jll.sandbox_path, joinpath(d, "artifacts")) for d in DEPOT_PATH)
+    SandboxVM_jll = Sandbox.SandboxVM_jll
+    @info("Testing with the VM helper", SandboxVM_jll.sandbox_vm_path, SandboxVM_jll.guest)
+    if should_build_local_sandbox
+        @test startswith(SandboxVM_jll.sandbox_vm_path, Scratch.scratch_dir())
+    end
 end
 
 # The modes the host supports: unprivileged unless we are root (which hides what an
@@ -51,7 +63,7 @@ if Sandbox.getuid() == 0
 end
 candidate_modes = Symbol[]
 Sandbox.getuid() != 0 && push!(candidate_modes, :userns)
-Sys.which("sudo") !== nothing && success(`sudo -k -n true`) && push!(candidate_modes, :sudo)
+Sys.islinux() && Sys.which("sudo") !== nothing && success(`sudo -k -n true`) && push!(candidate_modes, :sudo)
 rootfs_dir = Sandbox.debian_rootfs()
 sandbox_works(mode) = success(pipeline(Sandbox.command(SandboxConfig(; rootfs=rootfs_dir, mode), `/bin/true`);
                                        stdout=devnull, stderr=devnull))
@@ -93,9 +105,11 @@ if isdefined(Test, :detect_closure_boxes)
 end
 include("utils.jl")
 include("SandboxConfig.jl")
-include("Launcher.jl")
+# The launcher's own command line, nesting and multiarch need a Linux host.
+Sys.islinux() && include("Launcher.jl")
 include("Sandbox.jl")
 include("Isolation.jl")
 include("Lifecycle.jl")
-include("Nesting.jl")
-include("Multiarch.jl")
+Sys.islinux() && include("Nesting.jl")
+Sys.islinux() && include("Multiarch.jl")
+Sys.isapple() && include("VM.jl")
