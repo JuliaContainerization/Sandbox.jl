@@ -19,10 +19,10 @@ steps:
       '
     timeout_in_minutes: 10
 
-  - label: ":julia: Julia 1 - macOS aarch64"
+  - label: ":julia: Julia {{matrix.julia}} - macOS aarch64"
     plugins:
       - JuliaCI/julia#v1:
-          version: "1"
+          version: "{{matrix.julia}}"
       - JuliaCI/julia-test#v1: ~
       - JuliaCI/julia-coverage#v1:
           dirs:
@@ -36,3 +36,8 @@ steps:
       SANDBOX_BUILD_LOCAL_SANDBOX: "auto"
       SANDBOX_TEST_REQUIRE_EXECUTORS: "true"
     timeout_in_minutes: 45
+    matrix:
+      setup:
+        julia:
+          - "1.10"
+          - "1"
