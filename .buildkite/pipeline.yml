@@ -18,3 +18,21 @@ steps:
           @assert Sandbox.probe_persist(ENV["SANDBOX_PERSISTENCE_DIR"]; verbose=true)
       '
     timeout_in_minutes: 10
+
+  - label: ":julia: Julia 1 - macOS aarch64"
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1"
+      - JuliaCI/julia-test#v1: ~
+      - JuliaCI/julia-coverage#v1:
+          dirs:
+            - src
+    agents:
+      queue: "test"
+      os: "macos"
+      arch: "aarch64"
+    env:
+      # Build the helper if needed. The guest still comes from the JLL.
+      SANDBOX_BUILD_LOCAL_SANDBOX: "auto"
+      SANDBOX_TEST_REQUIRE_EXECUTORS: "true"
+    timeout_in_minutes: 45
