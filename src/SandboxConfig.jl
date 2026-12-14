@@ -79,6 +79,7 @@ struct SandboxConfig
             end
         end
         startswith(cwd, '/') || throw(ArgumentError("cwd \"$(cwd)\" is not absolute"))
+        persist !== nothing && isempty(persist) && throw(ArgumentError("persist directory is empty"))
         mode in (:userns, :sudo) || throw(ArgumentError("mode must be :userns or :sudo, not $(repr(mode))"))
         tmpfs_size === nothing || (tmpfs_size = Tmpfs(size=tmpfs_size).size)
         multiarch_formats(multiarch)  # throws for unsupported platforms

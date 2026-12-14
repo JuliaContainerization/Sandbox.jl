@@ -173,6 +173,7 @@ operations(config) = (args = command(config, `/bin/true`).exec;
     @testset "errors" begin
         @test_throws ArgumentError SandboxConfig(; rootfs="rootfs")
         @test_throws ArgumentError SandboxConfig(; rootfs, cwd="work")
+        @test_throws ArgumentError SandboxConfig(; rootfs, persist="")
         @test_throws ArgumentError SandboxConfig(; rootfs, cwd="C:\\work")
         @test_throws ArgumentError SandboxConfig(; rootfs, mounts=["C:\\d" => Tmpfs()])
         @test_throws ArgumentError SandboxConfig(; rootfs, mode=:docker)

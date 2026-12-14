@@ -63,6 +63,15 @@ function remove_persist(dir::AbstractString; mode::Symbol=:userns)
     path = isempty(dir) ? dir : rstrip(normpath(dir), '/')
     isempty(path) && throw(ArgumentError("persist directory \"$(dir)\" is empty or the root"))
     islink(path) && throw(ArgumentError("persist directory \"$(dir)\" is a symlink"))
+    isdir(path) || throw(ArgumentError("\"$(dir)\" is not a directory"))
+    # Recursive removal can empty the working directory before failing to remove
+    # the directory itself. Check its parents too, even through a symlink.
+    parent = pwd()
+    while true
+        samefile(path, parent) && throw(ArgumentError("persist directory \"$(dir)\" contains the working directory"))
+        parent == dirname(parent) && break
+        parent = dirname(parent)
+    end
     dir = path
     if mode == :sudo
         run(`sudo rm -rf -- $(dir)`)

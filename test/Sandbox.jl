@@ -293,7 +293,11 @@ end
         cd(joinpath(dir, "persist")) do
             @test_throws ArgumentError Sandbox.remove_persist("")
             @test_throws ArgumentError Sandbox.remove_persist("/")
+            @test_throws ArgumentError Sandbox.remove_persist("work/..")
+            @test_throws ArgumentError Sandbox.remove_persist(pwd())
+            @test_throws ArgumentError Sandbox.remove_persist(dir)
         end
+        @test_throws ArgumentError Sandbox.remove_persist(victim)
         @test isfile(joinpath(dir, "persist", "file"))
         @test_throws ArgumentError Sandbox.remove_persist(joinpath(dir, "persist"); mode=:root)
         Sandbox.remove_persist(joinpath(dir, "persist"))
