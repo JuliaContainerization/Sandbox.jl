@@ -78,8 +78,9 @@ for mode in modes
 
         @testset "defaults" begin
             p, out, err = sandbox_run(config(), `/bin/ls /dev`)
-            @test issubset(["fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout",
+            @test issubset(["fd", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout",
                             "urandom", "zero"], split(out))
+            Sys.islinux() && @test ("full" in split(out)) == ispath("/dev/full")
             p, out, err = sandbox_run(config(), `/usr/bin/stat -f -c %T /dev /dev/shm /dev/pts`)
             @test split(out) == ["tmpfs", "tmpfs", "devpts"]
             # A mount replaces the default at its destination

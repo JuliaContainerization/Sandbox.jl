@@ -144,10 +144,12 @@ config's `mounts` is a host path.
 """
 function default_mounts()
     mounts = Pair{String,Mount}["/dev" => Tmpfs(mode=0o755)]
-    for node in ("null", "zero", "full", "random", "urandom")
+    for node in ("null", "zero", "random", "urandom")
         push!(mounts, "/dev/$(node)" => Bind("/dev/$(node)"; writable=true, devices=true))
     end
     append!(mounts, Pair{String,Mount}[
+        # Sandbox.jl 2 doesn't provide /dev/full to nested sandboxes.
+        "/dev/full" => Bind("/dev/full"; writable=true, devices=true, optional=true),
         "/dev/tty" => Bind("/dev/tty"; writable=true, devices=true, optional=true),
         "/dev/pts" => Devpts(),
         "/dev/ptmx" => Symlink("pts/ptmx"),

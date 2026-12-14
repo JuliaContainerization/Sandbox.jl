@@ -62,11 +62,12 @@ parents first):
 * `Tmpfs(; size=nothing, mode=0o755)`: a fresh tmpfs.
 * `Symlink(target)`: a symbolic link.
 
-Before these come the default mounts (`Sandbox.default_mounts()`): a fresh `/dev` with
-`null`, `zero`, `full`, `random`, `urandom`, `tty`, pseudo-terminals and `/dev/shm`, the
-host's `/sys` read-only, and a read-only view of the sandbox's cgroup at
-`/sys/fs/cgroup`.  A mount at or above one of their destinations replaces it, e.g.
-`"/dev/shm" => Tmpfs(size="8G", mode=0o1777)`, and `defaults=false` leaves them all out.
+Sandbox sets up `Sandbox.default_mounts()` first. The sandbox gets a fresh `/dev`
+with `null`, `zero`, `random`, `urandom`, pseudo-terminals and `/dev/shm`, plus `full`
+and `tty` where available. It also gets read-only views of the host's `/sys` and
+its own cgroup at `/sys/fs/cgroup`. A mount at or above a default's destination
+replaces it, e.g. `"/dev/shm" => Tmpfs(size="8G", mode=0o1777)`. Set `defaults=false`
+to omit them all.
 `/proc` is always the procfs of the sandbox's PID namespace.
 
 ## Persistence
