@@ -112,7 +112,7 @@ end
             @test occursin("isn't a file", err)
             # (a path of 1012 bytes, so that `state.img` fits in PATH_MAX and
             # `state.img.new` doesn't, from a parent of any length)
-            left, parts = 1012 - length(parent), String[]
+            left, parts = 1012 - sizeof(parent), String[]
             while left > 202
                 push!(parts, "x"^200)
                 left -= 201
