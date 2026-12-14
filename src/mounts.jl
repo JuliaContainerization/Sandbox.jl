@@ -14,8 +14,9 @@ The host path `source` (a directory or a file), including the mounts below it.
 
 - `writable`: writes go to `source`; otherwise it is read-only, including the mounts
   below it.
-- `devices`: device nodes in it work, as for `/dev/kvm` or a GPU.  Otherwise they can't
-  be opened.  Setuid bits never take effect.
+- `devices`: allow opening device nodes such as `/dev/kvm`. On Linux, a read-only
+  mount still allows writes to a device if its permissions allow them. Bind only
+  the nodes the command needs. Setuid bits never take effect.
 - `optional`: skip it if `source` doesn't exist, rather than fail.
 """
 struct Bind <: Mount

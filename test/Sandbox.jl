@@ -69,8 +69,11 @@ for mode in modes
                                       `/bin/sh -c "echo > /null"`)
             @test !success(p)
             @test occursin("Permission denied", err)
-            @test success(run(config(; mounts=["/null" => Bind("/dev/null"; writable=true, devices=true)]),
-                              `/bin/sh -c "echo > /null && echo > /dev/null"`))
+            # A read-only mount still permits writes to a device.
+            for writable in (false, true)
+                mounts = ["/null" => Bind("/dev/null"; writable, devices=true)]
+                @test success(run(config(; mounts), `/bin/sh -c "echo > /null && echo > /dev/null"`))
+            end
         end
 
         @testset "defaults" begin

@@ -51,9 +51,10 @@ The command exits as it would outside, or with 125 when the sandbox could not be
 parents first):
 
 * `Bind(source; writable=false, devices=false, optional=false)`: a host file or
-  directory, read-only unless `writable`.  Device nodes in it only work with `devices`
-  (for `/dev/kvm` or a GPU), and setuid bits never do.  An `optional` source may be
-  missing.
+  directory, read-only unless `writable`. Setuid bits never take effect. On Linux,
+  `devices=true` allows opening device nodes, even for writing on a read-only mount.
+  Bind just the nodes you need, e.g. `"/dev/kvm" => Bind("/dev/kvm"; devices=true)`.
+  An `optional` source may be missing.
 * `Overlay(source; readonly=false)`: a host directory, whose changes go to the persist
   directory (or nowhere, see below) instead of `source`.  With `readonly`, an overlay
   shows what an earlier overlay at the same destination persisted.  Given a list of
