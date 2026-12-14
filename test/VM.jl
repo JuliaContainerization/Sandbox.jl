@@ -299,6 +299,10 @@ end
         @test (r.status, r.restored, r.error) == ("3", true, "-")
         @test occursin("tty0\r\ntty1\r\ntty2\r\n30 90\r\nvia-tty\r\nerr\r\nready\r\nresized\r\n", r.output)
 
+        # A background job that never reads stdin must not stop on SIGTTIN or SIGTTOU.
+        r = on_terminal("background\n", `/bin/true`)
+        @test (r.status, r.restored) == ("0", true)
+
         # Job control: Ctrl-C and Ctrl-Z reach the foreground job, not the shell.  (The
         # quotes keep the echo of what is typed from matching what the command prints.)
         r = on_terminal(raw"""
@@ -345,6 +349,14 @@ end
             """
         r = play("expect piped\n", [python, "-I", "-c", other_stderr, split(dyld, '=', limit=2)[2], c.exec...], c.env)
         @test (r.status, r.error) == ("0", "-")
+
+        # A read already in progress when the shell backgrounds the job must
+        # not stop it when the user types at the prompt.
+        c_bg = command(vm_config(), `/bin/sh -c 'echo ready; sleep 1'`)
+        r = play("expect ready\nbg\nsend hello\\r\n",
+                 [python, "-I", "-c", other_stderr, split(dyld, '=', limit=2)[2], c_bg.exec...], c_bg.env)
+        @test (r.status, r.error) == ("0", "-")
+
         # but not with stderr on /dev/tty, which is the same terminal
         dev_tty = replace(other_stderr, "m, s = os.openpty()" => "s = os.open('/dev/tty', os.O_RDWR)",
                           "os.set_inheritable(m, True)\n" => "")

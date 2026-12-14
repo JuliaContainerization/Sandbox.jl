@@ -130,7 +130,7 @@ quarters of the Mac's memory.
   `Cmd`'s process with `SIGKILL` is a power loss for the VM: the image may lose what the
   run wrote last.
 * Only the standard streams reach the command, not other file descriptors.  When all
-  three are the same terminal, as with ``run(config, `/bin/bash -l`)`` from one, the
+  three share a foreground terminal, as with ``run(config, `/bin/bash -l`)``, the
   command gets a terminal of the same size in the VM, as with `docker run -t`, and keys
   such as Ctrl-C go to the command rather than to Julia.  As with Docker, a `SIGKILL`
   leaves that terminal raw (`reset` restores it).  Otherwise the streams are pipes, and

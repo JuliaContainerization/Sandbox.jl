@@ -5,7 +5,7 @@
 // with its exit code, or killed by the same signal.  If the VM ends without a status,
 // it exits with 125.
 //
-// When its standard streams are all one terminal, the command gets a terminal in the VM, as
+// A foreground command with all streams on one terminal gets a terminal in the VM, as
 // with `docker run -t`, and ours is raw while the command runs, so that what the user
 // types, Ctrl-C and Ctrl-Z included, goes to the command as it is.
 //
@@ -220,6 +220,11 @@ static void credit(struct stream *s, uint32_t n) {
   send_message(VM_MSG_CREDIT, msg, 5);
 }
 
+static bool background(void) {
+  pid_t foreground = tcgetpgrp(STDIN_FILENO);
+  return foreground >= 0 && foreground != getpgrp();
+}
+
 static void *relay(void *arg) {
   struct stream *s = arg;
   static __thread char buf[65536];
@@ -228,6 +233,12 @@ static void *relay(void *arg) {
       ssize_t n = read(s->fd, buf, sizeof(buf));
       if (n < 0 && errno == EINTR)
         continue;
+      // The shell can background us during read(). With SIGTTIN ignored
+      // the terminal returns EIO until we're in the foreground again.
+      if (n < 0 && errno == EIO && background()) {
+        usleep(100000);
+        continue;
+      }
       // Our input may be non-blocking too (see `write_all`)
       if (n < 0 && errno == EAGAIN) {
         struct pollfd p = {s->fd, POLLIN, 0};
@@ -518,7 +529,7 @@ static bool on_terminal(void) {
 }
 
 int main(int argc, char **argv) {
-  tty = on_terminal();
+  tty = !background() && on_terminal();
   // Signals wait in a pipe until the guest can take them, or end the run before that.
   if (pipe(signal_pipe) || pipe(done_pipe))
     die("pipe: %s", strerror(errno));
@@ -528,6 +539,8 @@ int main(int argc, char **argv) {
   }
   fcntl(signal_pipe[1], F_SETFL, O_NONBLOCK);
   signal(SIGPIPE, SIG_IGN);
+  // Reading ahead must not stop a job that never reads stdin.
+  signal(SIGTTIN, SIG_IGN);
   for (size_t k = 0; k < sizeof(forwarded) / sizeof(*forwarded); k++)
     signal(forwarded[k], on_signal);
 

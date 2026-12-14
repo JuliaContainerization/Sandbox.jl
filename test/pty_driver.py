@@ -4,6 +4,8 @@
 #   env NAME=VALUE   a variable of the command's environment, which is only these (macOS
 #                    keeps DYLD_* variables from reaching this script through its own)
 #   size ROWS COLS   the terminal's size, before the command starts
+#   background       start the command as a background job
+#   bg               suspend the command and resume it in the background
 #   expect REGEX     wait until the output since the last match matches
 #   send TEXT        type TEXT, with escapes such as \r and \x03
 #   resize ROWS COLS change the terminal's size
@@ -32,20 +34,21 @@ def set_size(fd, rows, cols):
 env = dict(arg.split("=", 1) for kind, arg in steps if kind == "env")
 steps = [step for step in steps if step[0] != "env"]
 
-# We lead the terminal's session, as a shell does, and the command runs in the
-# foreground: macOS revokes a terminal whose session leader exits, and we look at its
-# mode after the command has ended.
+# Keep the session leader alive to inspect the terminal after the command
+# exits. macOS revokes the terminal when the session leader exits.
 os.setsid()
 master, slave = os.openpty()
 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 if steps and steps[0][0] == "size":
     set_size(slave, *steps.pop(0)[1].split())
 before = mode(slave)
+background = any(kind == "background" for kind, _ in steps)
 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 pid = os.fork()
 if pid == 0:
     os.setpgid(0, 0)
-    os.tcsetpgrp(slave, os.getpid())
+    if not background:
+        os.tcsetpgrp(slave, os.getpid())
     signal.signal(signal.SIGTTOU, signal.SIG_DFL)
     os.close(master)
     for fd in (0, 1, 2):
@@ -53,7 +56,8 @@ if pid == 0:
     os.execve(sys.argv[2], sys.argv[2:], env)
 try:
     os.setpgid(pid, pid)
-    os.tcsetpgrp(slave, pid)
+    if not background:
+        os.tcsetpgrp(slave, pid)
 except OSError:
     pass  # the child did it, and may have exec'd already
 
@@ -77,8 +81,13 @@ status, error, pos = None, "-", 0
 def reap(flags=os.WNOHANG):
     global status
     if status is None:
-        p, st = os.waitpid(pid, flags)
-        if p and not os.WIFSTOPPED(st):
+        p, st = os.waitpid(pid, flags | os.WUNTRACED)
+        if p and os.WIFSTOPPED(st):
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            status = f"stopped({os.WSTOPSIG(st)})"
+            return
+        if p:
             status = os.WEXITSTATUS(st) if os.WIFEXITED(st) else -os.WTERMSIG(st)
 
 for kind, arg in steps:
@@ -107,6 +116,11 @@ for kind, arg in steps:
             pump(0.05)
     elif kind == "signal":
         os.kill(pid, int(arg))
+    elif kind == "bg":
+        os.kill(pid, signal.SIGSTOP)
+        os.waitpid(pid, os.WUNTRACED)
+        os.tcsetpgrp(slave, os.getpgrp())
+        os.kill(pid, signal.SIGCONT)
     if error != "-":
         break
 
