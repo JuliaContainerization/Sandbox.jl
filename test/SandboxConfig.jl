@@ -177,6 +177,15 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test_throws ArgumentError SandboxConfig(; rootfs="rootfs")
         @test_throws ArgumentError SandboxConfig(; rootfs, cwd="work")
         @test_throws ArgumentError SandboxConfig(; rootfs, persist="")
+        config = SandboxConfig(; rootfs)
+        if hasfield(Cmd, :uid)
+            @test_throws ArgumentError command(config, Cmd(`/bin/true`; uid=UInt32(123)))
+            @test_throws ArgumentError command(config, Cmd(`/bin/true`; gid=UInt32(123)))
+        end
+        @test_throws ArgumentError command(config, Cmd(`/bin/true`; env=["missing_value"]))
+        for name in ("", "A=B")
+            @test_throws ArgumentError command(SandboxConfig(; rootfs, env=Dict(name => "x")), `/bin/true`)
+        end
         @test_throws ArgumentError SandboxConfig(; rootfs, cwd="C:\\work")
         @test_throws ArgumentError SandboxConfig(; rootfs, mounts=["C:\\d" => Tmpfs()])
         @test_throws ArgumentError SandboxConfig(; rootfs, mode=:docker)

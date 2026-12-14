@@ -97,13 +97,8 @@ function active_defaults(config::SandboxConfig)
     end
 end
 
-# The launcher's arguments (without the launcher) and the environment of the command, for
-# running `cmd` in `config`.  `hostpath` maps a host path of the config, its rootfs or a
-# mount source, to that path where the launcher runs, and `persist` is the launcher's path
-# of the persist directory (in a VM, where the guest mounted its disk image).  On a Linux host both are the config's own; another host
-# runs the launcher in a Linux VM.  Paths in the sandbox (destinations, `cwd`, symlink
-# targets and `cmd`) are passed as they are, and so are the sources of the default mounts,
-# which belong to the system that runs the launcher.
+# Translate host paths to the launcher's filesystem. The default mounts already
+# refer to that filesystem, even when the launcher runs in a VM.
 function launcher_invocation(config::SandboxConfig, cmd::Cmd;
                              hostpath=identity, persist=config.persist)
     args = String[]
@@ -125,8 +120,12 @@ function launcher_invocation(config::SandboxConfig, cmd::Cmd;
 
     env = copy(config.env)
     for var in something(cmd.env, String[])
-        name, value = split(var, '='; limit=2)
-        env[name] = value
+        parts = split(var, '='; limit=2)
+        length(parts) == 2 || throw(ArgumentError("expected NAME=value in the command environment"))
+        env[first(parts)] = last(parts)
+    end
+    for name in keys(env)
+        (isempty(name) || occursin('=', name)) && throw(ArgumentError("invalid environment variable name $(repr(name))"))
     end
     return args, sort!(["$(name)=$(value)" for (name, value) in env])
 end
@@ -145,8 +144,9 @@ exits as `cmd` does, or with 125 if the sandbox could not be set up, 126 if `cmd
 be executed, and 127 if it was not found.
 
 `cmd`'s executable is a path in the sandbox, not looked up in its `PATH`.  Its environment
-is `config.env` plus that of `cmd`, and nothing else; `ignorestatus`, `detach` and `cpus`
-carry over.  `cmd` can't have a `dir`: the working directory is `config.cwd`.
+is `config.env` with overrides from `cmd`. The launcher removes `SUDO_UID` and `SUDO_GID`.
+`ignorestatus`, `detach` and `cpus` carry over. Set the working directory and user in
+`config` (`cwd`, `uid`, `gid`). The corresponding options on `cmd` are rejected.
 
 This has no side effects.  Unlike `run(config, cmd)`, it doesn't register the interpreters
 for `config.multiarch` (see [`Sandbox.register_multiarch`](@ref)).
@@ -154,6 +154,9 @@ for `config.multiarch` (see [`Sandbox.register_multiarch`](@ref)).
 function command(config::SandboxConfig, cmd::Cmd)
     isempty(cmd.dir) ||
         throw(ArgumentError("the working directory in the sandbox is the config's `cwd`, not the command's `dir`"))
+    if hasfield(Cmd, :uid) && (cmd.uid !== nothing || cmd.gid !== nothing)
+        throw(ArgumentError("set uid and gid on SandboxConfig"))
+    end
     UserNSSandbox_jll.is_available() ||
         error("Sandbox.jl needs a Linux host; on macOS or Windows, run it in a Linux VM or in WSL2")
     args, env = launcher_invocation(config, cmd)
