@@ -3,8 +3,7 @@
                   hostname=nothing, persist=nothing, tmpfs_size=nothing, mode=:userns,
                   multiarch=Platform[], verbose=false)
 
-What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command into a
-`Cmd` that runs the command in it.
+Describe a sandbox for [`Sandbox.command`](@ref).
 
 - `rootfs`: the host directory that is the sandbox's `/`.  The sandbox sees an overlay
   of it: its changes go to `persist`, not to `rootfs`.
@@ -30,9 +29,9 @@ What a sandbox is made of.  [`Sandbox.command`](@ref) turns it and a command int
   sets it up as root, through `sudo`, for kernels that don't allow an overlay in a user
   namespace; the command still runs as the calling user.  On macOS, where the sandbox
   runs in a VM, only `:userns`.
-- `multiarch`: platforms whose executables the sandbox should be able to run, through
-  QEMU (on macOS, none yet but the Mac's own, aarch64).  [`Sandbox.register_multiarch`](@ref) registers what that needs with the kernel
-  (`run` does so itself).
+- `multiarch`: Linux platforms to support through QEMU. Call
+  [`Sandbox.register_multiarch`](@ref) before using `Sandbox.command`. The `run`
+  method handles registration automatically. macOS supports only aarch64.
 - `verbose`: have the launcher tell what it sets up.
 
 `rootfs`, `persist` and the sources of binds and overlays are paths on the host, in its
