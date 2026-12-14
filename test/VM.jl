@@ -14,7 +14,6 @@ function sandbox_run_in(config, cmd; stdin=devnull)
     p = run(pipeline(command(config, ignorestatus(cmd)); stdin, stdout=out, stderr=err))
     return p, String(take!(out)), String(take!(err))
 end
-helper_dirs() = filter(startswith("sandbox_vm."), readdir(tempdir()))
 
 # Starts `script`, waits until it prints "ready", sends `sig`, and returns the process and
 # what it printed after, which it reads after `delay` seconds.  A run that takes over
@@ -38,8 +37,6 @@ function signal_when_ready(script, sig; timeout=30, delay=0, kwargs...)
 end
 
 @testset "VM" begin
-    leftovers = helper_dirs()
-
     @testset "status and signals" begin
         p, _ = signal_when_ready("trap 'exit 0' TERM; echo ready; sleep 100 & wait", Base.SIGTERM)
         @test (p.exitcode, p.termsignal) == (0, 0)
@@ -73,7 +70,7 @@ end
     end
 
     # Without a SIGKILL, the helper's socket directory is gone at the end
-    @test helper_dirs() ⊆ leftovers
+    @test !any(startswith("sandbox_vm."), readdir(tempdir()))
 
     @testset "persist" begin
         persist = new_persist_dir()

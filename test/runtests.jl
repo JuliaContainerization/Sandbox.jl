@@ -112,4 +112,11 @@ include("Isolation.jl")
 include("Lifecycle.jl")
 Sys.islinux() && include("Nesting.jl")
 Sys.islinux() && include("Multiarch.jl")
-Sys.isapple() && include("VM.jl")
+if Sys.isapple()
+    # Check socket cleanup without counting other helpers running on this Mac.
+    mktempdir() do dir
+        withenv("TMPDIR" => dir) do
+            include("VM.jl")
+        end
+    end
+end
