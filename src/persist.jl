@@ -31,25 +31,25 @@ function probe_persist(dir::AbstractString; rootfs::AbstractString=debian_rootfs
         write(joinpath(lower, "d", "f"), "f")
         write(joinpath(lower, "g"), "g")
         state = mktempdir(dir; cleanup=false)
-        err = IOBuffer()
-        config(mount) = SandboxConfig(; rootfs, mounts=["/p" => mount], persist=state, mode,
-                                      env=Dict("PATH" => "/usr/bin:/bin"), verbose)
+        function probe(mount, cmd)
+            config = SandboxConfig(; rootfs, mounts=["/p" => mount], persist=state, mode,
+                                   env=Dict("PATH" => "/usr/bin:/bin"), verbose)
+            # Julia 1.10 closes the buffer for writing when the command exits.
+            err = verbose ? IOBuffer() : devnull
+            success(pipeline(command(config, cmd); stdout=devnull, stderr=err)) && return true
+            verbose && @warn("Overlays don't work with a persist directory in $(dir)", stderr=String(take!(err)))
+            return false
+        end
         # A directory deleted and created again must hide what the lower layer has in it,
         # also when mounted again later, and a modified file must keep its changes.
         ok = try
-            success(pipeline(command(config(Overlay(lower)),
-                                     `/bin/sh -c 'rm -r /p/d && mkdir /p/d && echo x > /p/g'`);
-                             stdout=devnull, stderr=err)) &&
-            success(pipeline(command(config(Overlay(lower; readonly=true)),
-                                     `/bin/sh -c 'test -d /p/d && test ! -e /p/d/f && test "$(cat /p/g)" = x'`);
-                             stdout=devnull, stderr=err))
+            probe(Overlay(lower), `/bin/sh -c 'rm -r /p/d && mkdir /p/d && echo x > /p/g'`) &&
+            probe(Overlay(lower; readonly=true),
+                  `/bin/sh -c 'test -d /p/d && test ! -e /p/d/f && test "$(cat /p/g)" = x'`)
         finally
             remove_persist(state; mode)
         end
-        if !ok
-            verbose && @warn("Overlays don't work with a persist directory in $(dir)", stderr=String(take!(err)))
-            mode == :userns && check_restricted_unprivileged_userns()
-        end
+        !ok && mode == :userns && check_restricted_unprivileged_userns()
         return ok
     end
 end

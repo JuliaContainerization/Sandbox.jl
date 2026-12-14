@@ -269,7 +269,7 @@ end
     for mode in modes
         dir = Sandbox.scratch_persist_dir()
         @test isdir(dir)
-        @test Sandbox.probe_persist(dir; rootfs=rootfs_dir, mode)
+        @test_logs @test Sandbox.probe_persist(dir; rootfs=rootfs_dir, mode, verbose=true)
         @test isempty(readdir(dir))
         # A probe that fails cleans up as well
         @test !Sandbox.probe_persist(dir; rootfs=joinpath(dir, "nope"), mode)
