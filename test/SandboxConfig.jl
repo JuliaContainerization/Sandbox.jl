@@ -50,7 +50,7 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         @test first.(config.mounts) == ["/a\\b", "/l"]
         @test config.cwd == "/w\\x"
         @test operations(config)[end-2:end] == ["--symlink", "../x/./y", "/l"]
-        @test Sandbox.within("/a/b", "/a") && Sandbox.within("/a", "/a/")
+        @test Sandbox.within("/a/b", "/a") && Sandbox.within("/a", "/a")
         @test !Sandbox.within("/ab", "/a") && !Sandbox.within("/a\\b", "/a")
 
         # Any collection of pairs will do
@@ -97,6 +97,9 @@ operations(config) = (args = command(config, `/bin/true`).exec;
         config = SandboxConfig(; rootfs, mounts=["/dev" => Bind("/dev"; writable=true, devices=true)])
         @test first.(all_mounts(config)) == ["/sys", "/sys/fs/cgroup", "/dev"]
         @test operations(config) == reduce(vcat, operation(dest, m) for (dest, m) in all_mounts(config))
+        config = SandboxConfig(; rootfs, mounts=["/de" => Tmpfs(), "/sys/./fs/" => Tmpfs()])
+        @test "/dev/null" in first.(Sandbox.active_defaults(config))
+        @test "/sys/fs/cgroup" ∉ first.(Sandbox.active_defaults(config))
         # Without defaults, only what is asked for
         config = SandboxConfig(; rootfs, defaults=false, mounts=["/dev/shm" => Tmpfs()])
         @test first.(all_mounts(config)) == ["/dev/shm"]

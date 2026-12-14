@@ -113,10 +113,15 @@ struct CgroupView <: Mount end
 operation(dest, m::Bind, hostpath=identity) = String[
     string("--", m.writable ? "" : "ro-", m.devices ? "dev-" : "", "bind", m.optional ? "-try" : ""),
     hostpath(m.source), dest]
-# The launcher takes the layers below the topmost one bottommost first, before it.
-operation(dest, m::Overlay, hostpath=identity) = String[
-    collect(Iterators.flatten(("--overlay-src", hostpath(s)) for s in reverse(m.sources[2:end])));
-    m.readonly ? "--ro-overlay" : "--overlay"; hostpath(first(m.sources)); dest]
+# The launcher takes the lower layers bottom first, then the top layer.
+function operation(dest, m::Overlay, hostpath=identity)
+    args = String[]
+    for i in length(m.sources):-1:2
+        push!(args, "--overlay-src", hostpath(m.sources[i]))
+    end
+    push!(args, m.readonly ? "--ro-overlay" : "--overlay", hostpath(first(m.sources)), dest)
+    return args
+end
 operation(dest, m::Mount, hostpath) = operation(dest, m)
 operation(dest, m::Tmpfs) = String["--tmpfs", dest,
     join(["mode=$(string(m.mode, base=8))"; m.size === nothing ? String[] : ["size=$(m.size)"]], ",")]
@@ -183,9 +188,8 @@ function destination(path::AbstractString)
     return path
 end
 
-# Whether the destination `path` is `dir` or below it.
-within(path, dir) = (p = linux_components(path); d = linux_components(dir);
-                     length(p) >= length(d) && p[1:length(d)] == d)
+# Both destinations are normalized, so a prefix must end at a component boundary.
+within(path, dir) = startswith(path, dir) && (path == dir || path[ncodeunits(dir)+1] == '/')
 
 # The mounts given to `SandboxConfig`, in order: a vector as it is, a dictionary with
 # parents before their children.
